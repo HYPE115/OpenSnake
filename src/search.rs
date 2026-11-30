@@ -1317,7 +1317,7 @@ impl Searcher {
             && beta.abs() < MATE_SCORE - 100.0
         {
             let static_eval = self.eval_score(board);
-            let margin = (300 * depth as i32).min(900);
+            let margin = 250 * depth as i32;
             if (maximizing && static_eval + margin as f64 <= alpha)
                 || (!maximizing && static_eval - margin as f64 >= beta)
             {
@@ -1328,17 +1328,17 @@ impl Searcher {
             }
         }
 
-        // --- Reverse Futility Pruning (RFP) ---
-        if !is_root_move && !in_check && depth <= 5 && beta.abs() < MATE_SCORE - 100.0 {
-            let static_eval = self.eval_score(board);
-            let margin = (120 * depth as i32) as f64;
-            if maximizing && static_eval - margin >= beta {
-                return static_eval;
-            }
-            if !maximizing && static_eval + margin <= alpha {
-                return static_eval;
-            }
-        }
+        // --- Reverse Futility Pruning (RFP) (désactivé temporairement, trop agressif) ---
+        // if !is_root_move && !in_check && depth <= 5 && beta.abs() < MATE_SCORE - 100.0 {
+        //     let static_eval = self.eval_score(board);
+        //     let margin = (120 * depth as i32) as f64;
+        //     if maximizing && static_eval - margin >= beta {
+        //         return static_eval;
+        //     }
+        //     if !maximizing && static_eval + margin <= alpha {
+        //         return static_eval;
+        //     }
+        // }
 
         // --- ProbCut : si l'évaluation statique est très au-dessus de beta,
         //     une recherche réduite peut confirmer la coupure sans tout explorer.
@@ -1475,20 +1475,15 @@ impl Searcher {
                     && !in_check
                     && !is_capture(board, m)
                     && !is_promotion(m)
-                    && depth >= 2
+                    && idx >= 4
+                    && depth >= 3
                 {
-                    let threshold = match depth {
-                        2 => 6usize,
-                        3 => 9usize,
-                        _ => (self.cfg.lmp_margin_base as usize / 20 + depth as usize * 3).max(10),
-                    };
-                    if idx >= threshold {
-                        let static_eval = self.eval_score(board);
-                        let margin = (self.cfg.lmp_margin_base
-                            + self.cfg.lmp_margin_depth * depth as i32) as f64;
-                        if static_eval + margin <= alpha {
-                            continue;
-                        }
+                    let static_eval = self.eval_score(board);
+                    let margin = (self.cfg.lmp_margin_base
+                        + self.cfg.lmp_margin_depth * depth as i32
+                        + (idx as i32) * 15) as f64;
+                    if static_eval + margin <= alpha {
+                        continue;
                     }
                 }
 
@@ -1599,20 +1594,15 @@ impl Searcher {
                     && !in_check
                     && !is_capture(board, m)
                     && !is_promotion(m)
-                    && depth >= 2
+                    && idx >= 4
+                    && depth >= 3
                 {
-                    let threshold = match depth {
-                        2 => 6usize,
-                        3 => 9usize,
-                        _ => (self.cfg.lmp_margin_base as usize / 20 + depth as usize * 3).max(10),
-                    };
-                    if idx >= threshold {
-                        let static_eval = self.eval_score(board);
-                        let margin = (self.cfg.lmp_margin_base
-                            + self.cfg.lmp_margin_depth * depth as i32) as f64;
-                        if static_eval - margin >= beta {
-                            continue;
-                        }
+                    let static_eval = self.eval_score(board);
+                    let margin = (self.cfg.lmp_margin_base
+                        + self.cfg.lmp_margin_depth * depth as i32
+                        + (idx as i32) * 15) as f64;
+                    if static_eval - margin >= beta {
+                        continue;
                     }
                 }
 

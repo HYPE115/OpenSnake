@@ -328,7 +328,7 @@ impl SearchConfig {
             use_razoring: true,
             use_probcut: true,
             use_tactical_safety: true,
-            tactical_safety_depth: 10,
+            tactical_safety_depth: 12,
             node_limit: 0,
             nps_limit: 0,
             elo_error_scale: 100,

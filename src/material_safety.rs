@@ -142,7 +142,7 @@ fn opponent_can_win_material(board: &Board, depth: u32) -> bool {
 
 /// Pénalité appliquée (en centipawns) à un coup jugé tactiquement dangereux.
 /// La pénalité est proportionnelle à la valeur de la pièce la plus menacée.
-pub const MATERIAL_UNSAFE_PENALTY_BASE: f64 = -150.0;
+pub const MATERIAL_UNSAFE_PENALTY_BASE: f64 = -300.0;
 
 /// Calcule un ajustement de score basé sur la sécurité matérielle du coup.
 ///
