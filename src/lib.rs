@@ -1,10 +1,22 @@
+pub mod bits;
 pub mod board;
+pub mod book;
+pub mod config;
 pub mod engine;
 pub mod move_gen;
+pub mod simd;
+pub mod sprt;
+pub mod nnue;
+pub mod syzygy;
+pub mod material_safety;
+pub mod tactical_patterns;
+pub mod adaptive_eval;
 pub mod search;
+pub mod tables;
 pub mod uci;
 
 pub use board::{Board, CastlingRights, Color, Move, Piece, PieceType, square_to_alg, alg_to_square};
 pub use engine::{Engine, ScoredMove, status};
 pub use move_gen::{legal_moves, ordered_moves, pseudo_legal_moves, is_capture, is_promotion, see};
+pub use material_safety::{adjust_score_for_safety, best_advantageous_capture, is_move_materially_safe, material_balance, simple_material_value};
 pub use search::{Searcher, SearchResult};

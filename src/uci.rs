@@ -1,14 +1,18 @@
 use crate::board::{Board, Color, Move};
+use crate::book::BookConfig;
+use crate::config::{parse_bool, TimeConfig};
+use crate::engine::evaluate_for;
 use crate::move_gen::legal_moves;
 use crate::search::{SearchResult, Searcher};
+use crate::syzygy::SyzygyConfig;
+use crate::sprt::{GameResult, SprtDecision, SprtModel, SprtState};
 use crate::{alg_to_square, square_to_alg};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-const INFINITE_DEPTH: u32 = 64;
 
 /// Protocole UCI (Universal Chess Interface).
 /// Cute Chess pilote le moteur via stdin/stdout : `position ...`, `go ...`, puis `bestmove`.
@@ -17,6 +21,7 @@ pub struct Uci {
     searcher: Searcher,
     elo: u32,
     hash_mb: usize,
+    threads: usize,
     multipv: usize,
     analyse_mode: bool,
     limit_strength: bool,
@@ -24,14 +29,66 @@ pub struct Uci {
     move_delay_ms: u64,
     /// Variation aléatoire ajoutée au délai (plage de temps). 0 = fixe.
     move_delay_jitter_ms: u64,
+    /// Tous les réglages de temps avancés (overhead, marges, plafonds...).
+    time: TimeConfig,
+    /// Afficher une estimation WDL dans les lignes `info`.
+    show_wdl: bool,
+    /// Afficher les paramètres effectifs au moment du `go`.
+    debug: bool,
+    /// `Ponder` : chercher en arrière-plan le coup de réponse après avoir joué.
+    ponder: bool,
+    /// Coup que l'on s'attend à ce que l'adversaire joue (envoyé avec `ponder`).
+    ponder_move: Option<Move>,
+    /// Chemin vers le répertoire des tablebases Syzygy (`.rtbw` / `.rtbz`).
+    syzygy_path: String,
+    /// Nombre maximal de pièces pour sonder Syzygy.
+    syzygy_probe_pieces: u8,
+    /// État du test séquentiel SPRT (comparaison de force entre deux moteurs).
+    sprt: SprtState,
+    /// Utiliser l'évaluation NNUE (HalfKP) au lieu de l'évaluation classique.
+    use_nnue: bool,
+    /// Une recherche principale vient de se terminer et on doit encore calculer
+    /// le coup ponder / envoyer `bestmove ... ponder ...`.
+    expect_ponder: bool,
+    /// Livre d'ouvertures intégré (désactivé par défaut).
+    book: BookConfig,
+    /// Historique UCI depuis `startpos`. `None` si la position vient d'un FEN,
+    /// dans ce cas le livre ne s'applique pas.
+    book_history: Option<Vec<String>>,
     /// Recherche en cours, pour pouvoir répondre à `stop` / `isready` / `quit`.
     running: Option<RunningSearch>,
+    /// Recherche de fond (ponder) en cours, si `Ponder` est activé.
+    ponder_search: Option<RunningSearch>,
 }
 
 struct RunningSearch {
     result_rx: mpsc::Receiver<SearchResult>,
     abort: Arc<AtomicBool>,
     multipv: usize,
+}
+
+fn looks_like_uci_move(s: &str) -> bool {
+    (s.len() == 4 || s.len() == 5)
+        && s.is_ascii()
+        && alg_to_square(&s[0..2]).is_some()
+        && alg_to_square(&s[2..4]).is_some()
+}
+
+fn parse_uci_move(board: &Board, s: &str) -> Option<Move> {
+    if !looks_like_uci_move(s) {
+        return None;
+    }
+    let from = alg_to_square(&s[0..2])?;
+    let to = alg_to_square(&s[2..4])?;
+    let promotion = match s.as_bytes().get(4) {
+        Some(b'q') => Some(crate::board::PieceType::Queen),
+        Some(b'r') => Some(crate::board::PieceType::Rook),
+        Some(b'b') => Some(crate::board::PieceType::Bishop),
+        Some(b'n') => Some(crate::board::PieceType::Knight),
+        _ => None,
+    };
+    let mv = Move::new(from, to, promotion);
+    legal_moves(board).contains(&mv).then_some(mv)
 }
 
 fn move_to_uci(m: &Move) -> String {
@@ -45,19 +102,25 @@ fn move_to_uci(m: &Move) -> String {
     format!("{}{}{}", square_to_alg(m.from), square_to_alg(m.to), promo)
 }
 
-fn parse_bool(value: &str) -> bool {
-    matches!(
-        value.trim().to_lowercase().as_str(),
-        "true" | "1" | "yes" | "on"
-    )
-}
-
-/// Délai de réflexion minimal (ms) déduit de l'ELO.
-/// Un joueur faible met plus de temps qu'un fort joueur :
-/// 200 ELO ≈ 2,3 s, 1500 ≈ 1 s, 2800 ≈ 0,6 s, 9999 ≈ 0,2 s.
-fn elo_delay_ms(elo: u32) -> u64 {
-    let ms = 2_100_000u64 / (700u64 + elo as u64);
-    ms.clamp(100, 5_000)
+/// Choisit le coup que l'on s'attend à ce que l'adversaire joue après notre
+/// coup : parmi tous les coups légaux adverses, celui qui donne le meilleur
+/// score du point de vue adverse (évaluation statique à un coup de profondeur).
+fn select_ponder_move(board: &Board, our_move: &Move) -> Option<Move> {
+    let mut next = *board;
+    next.make_move(our_move);
+    let color = next.turn;
+    let mut best_move: Option<Move> = None;
+    let mut best_score = f64::NEG_INFINITY;
+    for mv in legal_moves(&next) {
+        let mut after = next;
+        after.make_move(&mv);
+        let score = evaluate_for(&after, color);
+        if score > best_score {
+            best_score = score;
+            best_move = Some(mv);
+        }
+    }
+    best_move
 }
 
 /// Petit aléa dans `0..=max` pour une plage de temps, basé sur l'horloge.
@@ -72,41 +135,44 @@ fn jitter_ms(max: u64) -> u64 {
     nanos % (max + 1)
 }
 
-/// Calcule le temps de réflexion à partir des champs `go` envoyés par le GUI.
-fn allocate_time_ms(
-    movetime: Option<u64>,
-    remaining: Option<u64>,
+/// Estimation WDL grossière à partir d'un score en centipions.
+/// Sert uniquement à l'option d'affichage `UCI_ShowWDL`.
+fn wdl_from_cp(cp: f64) -> (u32, u32, u32) {
+    let draw = 0.6 * (-(cp / 200.0).powi(2)).exp();
+    let win_prob = 1.0 / (1.0 + 10f64.powf(-cp / 400.0));
+    let win = win_prob * (1.0 - draw);
+    let loss = (1.0 - win_prob) * (1.0 - draw);
+    let pct = |v: f64| -> u32 { (v * 100.0).round().max(0.0) as u32 };
+    let w = pct(win);
+    let d = pct(draw).max(1);
+    let l = pct(loss);
+    let total = w + d + l;
+    if total == 0 {
+        return (34, 32, 34);
+    }
+    let scale = 100.0 / total as f64;
+    let w = (w as f64 * scale).round() as u32;
+    let d = ((d as f64 * scale).round() as u32).max(1);
+    let l = 100u32.saturating_sub(w + d);
+    (w, d, l)
+}
+
+/// Budget de réflexion avec horloge : le délai « humain » reste borné par le
+/// temps alloué. Sans ça, un ELO faible (~950 ms de délai) jouait près d'une
+/// seconde par coup en 5+0.05 et perdait au chrono.
+fn clock_budget(
+    time: &TimeConfig,
+    remaining: u64,
     increment: u64,
     moves_to_go: u64,
-) -> Option<u64> {
-    if let Some(mt) = movetime {
-        // Marge de sécurité : on ne consomme pas 100% du movetime.
-        return Some(if mt > 50 { mt - 50 } else { mt });
-    }
-
-    let tr = remaining?;
-    let moves_to_go = moves_to_go.clamp(1, 60);
-    let base_time = tr / moves_to_go;
-    let increment_portion = increment / 2;
-    let mut time_for_move = base_time.saturating_add(increment_portion);
-
-    // Plancher : même en Zeitnot, on réfléchit un minimum.
-    if time_for_move < 10 {
-        time_for_move = 10;
-    }
-    // Plafond : jamais plus de 40% du temps restant sur un seul coup.
-    let max_time = tr * 40 / 100;
-    if time_for_move > max_time {
-        time_for_move = max_time;
-    }
-
-    // Marge de sécurité : 5% du temps alloué, au moins 100 ms.
-    let safety_margin = (time_for_move * 5 / 100).max(100);
-    Some(if time_for_move > safety_margin {
-        time_for_move - safety_margin
-    } else {
-        time_for_move
-    })
+    delay: u64,
+) -> (u64, u64) {
+    let allocated = time
+        .allocate_time_ms(None, Some(remaining), increment, moves_to_go)
+        .unwrap_or(0);
+    let cap = remaining.saturating_mul(time.delay_cap_pct) / 100;
+    let wait = delay.min(cap).min(allocated);
+    (allocated, wait)
 }
 
 impl Uci {
@@ -116,12 +182,26 @@ impl Uci {
             searcher: Searcher::new(),
             elo: 1500,
             hash_mb: 64,
+            threads: 1,
             multipv: 1,
             analyse_mode: false,
             limit_strength: true,
             move_delay_ms: 0,
             move_delay_jitter_ms: 0,
+            time: TimeConfig::new(),
+            show_wdl: false,
+            debug: false,
+            ponder: false,
+            ponder_move: None,
+            expect_ponder: false,
+            syzygy_path: String::new(),
+            syzygy_probe_pieces: 6,
+            book: BookConfig::new(),
+            book_history: Some(Vec::new()),
             running: None,
+            ponder_search: None,
+            sprt: SprtState::default(),
+            use_nnue: false,
         }
     }
 
@@ -148,24 +228,57 @@ impl Uci {
 
         // UCI : on attend la commande `uci` avant de s'identifier.
         loop {
-            if self.running.is_some() {
-                // Une recherche est en cours : on surveille son résultat et les commandes.
-                let result = {
-                    let task = self.running.as_ref().expect("running search");
-                    task.result_rx.recv_timeout(Duration::from_millis(20))
-                };
-                match result {
-                    Ok(result) => {
-                        self.finish_search(result, &mut out);
-                        continue;
+            let searching = self.running.is_some() || self.ponder_search.is_some();
+
+            if searching {
+                // Une recherche (principale et/ou ponder) est en cours : on
+                // surveille ses résultats et les commandes entrantes.
+                if let Some(task) = self.running.as_ref() {
+                    match task.result_rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(result) => {
+                            if self.expect_ponder {
+                                // La recherche principale vient de se terminer :
+                                // calculer le coup ponder, envoyer `bestmove X
+                                // ponder Y`, puis lancer la recherche de fond.
+                                self.expect_ponder = false;
+                                self.running = None;
+                                let ponder_mv = result
+                                    .best_move
+                                    .as_ref()
+                                    .and_then(|mv| select_ponder_move(&self.board, mv));
+                                self.ponder_move = ponder_mv.clone();
+                                self.finish_search(result, &mut out, ponder_mv.as_ref());
+                                if self.ponder && ponder_mv.is_some() {
+                                    self.start_ponder();
+                                }
+                            } else {
+                                self.finish_search(result, &mut out, None);
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            self.running = None;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        self.running = None;
+                }
+                if let Some(task) = self.ponder_search.as_ref() {
+                    match task.result_rx.recv_timeout(Duration::from_millis(10)) {
+                        Ok(_result) => {
+                            // Le ponder s'est terminé naturellement (stop) :
+                            // aucun `bestmove` n'est envoyé.
+                            self.ponder_search = None;
+                            self.ponder_move = None;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            self.ponder_search = None;
+                            self.ponder_move = None;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
 
-                match line_rx.recv_timeout(Duration::from_millis(20)) {
+                match line_rx.recv_timeout(Duration::from_millis(10)) {
                     Ok(line) => {
                         if let UciAction::Quit = self.handle_line(line.trim(), &mut out) {
                             break;
@@ -195,16 +308,45 @@ impl Uci {
     fn send_identification(&self, out: &mut io::StdoutLock) {
         self.send(out, "id name OpenSnake");
         self.send(out, "id author OpenSnake");
+
+        // Options UCI classiques.
         self.send(out, "option name UCI_Elo type spin default 1500 min 1 max 9999");
         self.send(
             out,
             "option name UCI_LimitStrength type check default true",
         );
         self.send(out, "option name Hash type spin default 64 min 1 max 1024");
+        self.send(out, "option name Threads type spin default 1 min 1 max 64");
         self.send(out, "option name MultiPV type spin default 1 min 1 max 10");
         self.send(out, "option name UCI_AnalyseMode type check default false");
         self.send(out, "option name MoveDelay type spin default 0 min 0 max 60000");
         self.send(out, "option name MoveDelayJitter type spin default 0 min 0 max 10000");
+        self.send(out, "option name UCI_ShowWDL type check default false");
+        self.send(out, "option name Debug type check default false");
+        self.send(out, "option name Ponder type check default false");
+        self.send(out, "option name SyzygyPath type string default ");
+        self.send(out, "option name SyzygyProbePieces type spin default 6 min 1 max 10");
+        self.send(out, "option name UseNNUE type check default false");
+        // SPRT : test séquentiel pour comparer la force de deux moteurs.
+        self.send(out, "option name SprtElo0 type spin default -5 min -9999 max 9999");
+        self.send(out, "option name SprtElo1 type spin default 5 min -9999 max 9999");
+        self.send(out, "option name SprtAlpha type spin default 5 min 1 max 100");
+        self.send(out, "option name SprtBeta type spin default 10 min 1 max 100");
+        self.send(out, "option name SprtModel type string default Elo");
+        self.send(out, "option name ClearHash type button");
+        self.send(out, "option name ClearHistory type button");
+        self.send(out, "option name Reset type button");
+
+        // Options avancées : recherche, évaluation, temps.
+        for option in Searcher::uci_options() {
+            self.send(out, &option);
+        }
+        for option in TimeConfig::uci_options() {
+            self.send(out, &option);
+        }
+        for option in BookConfig::uci_options() {
+            self.send(out, &option);
+        }
         self.send(out, "uciok");
     }
 
@@ -212,9 +354,19 @@ impl Uci {
         if let Some(task) = self.running.as_ref() {
             task.abort.store(true, Ordering::Relaxed);
         }
+        if let Some(task) = self.ponder_search.as_ref() {
+            task.abort.store(true, Ordering::Relaxed);
+        }
     }
 
-    fn finish_search(&mut self, result: SearchResult, out: &mut io::StdoutLock) {
+    /// Affiche les lignes `info` et envoie le `bestmove`. Si `ponder_move` est
+    /// donné, le `bestmove` inclut le suffixe `ponder <coup>`.
+    fn finish_search(
+        &mut self,
+        result: SearchResult,
+        out: &mut io::StdoutLock,
+        ponder_move: Option<&Move>,
+    ) {
         let multipv = self
             .running
             .as_ref()
@@ -251,10 +403,44 @@ impl Uci {
                     move_to_uci(mv)
                 ),
             );
+            if self.show_wdl {
+                let (w, d, l) = wdl_from_cp(*score);
+                self.send(
+                    out,
+                    &format!(
+                        "info depth {} multipv {} wdl {} {} {} pv {}",
+                        result.depth,
+                        rank + 1,
+                        w,
+                        d,
+                        l,
+                        move_to_uci(mv)
+                    ),
+                );
+            }
         }
 
-        match result.best_move {
-            Some(mv) => self.send(out, &format!("bestmove {}", move_to_uci(&mv))),
+        // Si `stop` arrive avant qu'une profondeur ne se termine (best_move
+        // encore vide), on renvoie tout de même un coup légal au lieu de 0000.
+        let fallback = result
+            .best_move
+            .or_else(|| legal_moves(&self.board).into_iter().next());
+
+        match fallback {
+            Some(mv) => {
+                if let Some(pm) = ponder_move {
+                    self.send(
+                        out,
+                        &format!(
+                            "bestmove {} ponder {}",
+                            move_to_uci(&mv),
+                            move_to_uci(pm)
+                        ),
+                    );
+                } else {
+                    self.send(out, &format!("bestmove {}", move_to_uci(&mv)));
+                }
+            }
             None => self.send(out, "bestmove 0000"),
         }
     }
@@ -269,7 +455,9 @@ impl Uci {
         match cmd {
             "uci" => self.send_identification(out),
             "debug" => {
-                // `debug on/off` : rien à afficher pour l'instant.
+                // `debug on/off` / `debug true` : affiche les paramètres effectifs.
+                let value = parts.next().unwrap_or("on");
+                self.debug = parse_bool(value) || value.eq_ignore_ascii_case("on");
             }
             "isready" => {
                 // Réponse immédiate, même pendant une recherche.
@@ -278,13 +466,27 @@ impl Uci {
             "setoption" => self.cmd_setoption(parts),
             "ucinewgame" => {
                 self.abort_search();
+                // On ne doit plus attendre le résultat de l'ancienne recherche :
+                // le board et l'état sont réinitialisés ci-dessous.
+                self.running = None;
+                self.ponder_search = None;
                 self.board = Board::new();
-                self.searcher = Searcher::new();
+                self.ponder_move = None;
+                self.expect_ponder = false;
+                // `new_game()` vide TT/heuristiques mais garde tous les paramètres.
+                self.searcher.new_game();
                 self.searcher.elo = self.elo;
-                self.searcher.set_hash_mb(self.hash_mb);
+                self.searcher.root_moves = None;
+                self.book_history = Some(Vec::new());
             }
             "position" => {
                 self.abort_search();
+                // On ne doit plus attendre le résultat de l'ancienne recherche :
+                // le board va être remplacé par cmd_position.
+                self.running = None;
+                self.ponder_move = None;
+                self.expect_ponder = false;
+                self.ponder_search = None;
                 self.cmd_position(parts);
             }
             "go" => {
@@ -293,11 +495,58 @@ impl Uci {
             }
             "stop" => self.abort_search(),
             "ponderhit" => {
-                // Ponder non annoncé : on ignore sans casser la recherche en cours.
+                // L'adversaire a joué le coup que l'on attendait : on arrête le
+                // ponder (s'il tournait encore) et on relance une recherche
+                // bornée sur la position actuelle pour répondre immédiatement.
+                self.abort_search();
+                self.ponder_search = None;
+                self.ponder_move = None;
+                self.expect_ponder = false;
+                self.cmd_go("go depth 6".split_whitespace(), out);
             }
             "quit" => {
                 self.abort_search();
                 return UciAction::Quit;
+            }
+            "sprt" => {
+                // Commande d'extension pour le test séquentiel SPRT.
+                //   sprt result win|draw|loss  : enregistre une partie
+                //   sprt reset                  : réinitialise l'état SPRT
+                //   sprt status                 : affiche l'état courant
+                let sub = parts.next().unwrap_or("");
+                match sub {
+                    "result" => {
+                        let r = parts.next().unwrap_or("");
+                        match r {
+                            "win" => self.sprt.add_result(GameResult::Win),
+                            "draw" => self.sprt.add_result(GameResult::Draw),
+                            "loss" => self.sprt.add_result(GameResult::Loss),
+                            _ => {}
+                        }
+                    }
+                    "reset" => self.sprt.reset(),
+                    "status" | _ => {
+                        let d = self.sprt.decision();
+                        self.send(
+                            out,
+                            &format!(
+                                "info string sprt games {} score {:.4} lr {:.4} decision {} elo0 {} elo1 {} alpha {} beta {}",
+                                self.sprt.games(),
+                                self.sprt.score(),
+                                self.sprt.likelihood_ratio(),
+                                match d {
+                                    SprtDecision::AcceptH0 => "H0",
+                                    SprtDecision::AcceptH1 => "H1",
+                                    SprtDecision::Continue => "continue",
+                                },
+                                self.sprt.params.elo0,
+                                self.sprt.params.elo1,
+                                self.sprt.params.alpha,
+                                self.sprt.params.beta,
+                            ),
+                        );
+                    }
+                }
             }
             _ => {
                 // Commande inconnue, ignorée (comme le demande la spec UCI).
@@ -316,6 +565,7 @@ impl Uci {
         match first {
             "startpos" => {
                 self.board = Board::new();
+                self.book_history = Some(Vec::new());
                 self.cmd_moves(&mut parts);
             }
             "fen" => {
@@ -328,6 +578,8 @@ impl Uci {
                     Ok(b) => self.board = b,
                     Err(_) => return,
                 }
+                // Un FEN peut être n'importe où : on ne tente pas le livre.
+                self.book_history = None;
                 self.cmd_moves(&mut parts);
             }
             _ => {}
@@ -367,6 +619,9 @@ impl Uci {
             let mv = Move::new(from_sq, to_sq, promotion);
             if legal_moves(&self.board).contains(&mv) {
                 self.board.make_move(&mv);
+                if let Some(history) = self.book_history.as_mut() {
+                    history.push(mv_str.to_lowercase());
+                }
             }
         }
     }
@@ -377,15 +632,64 @@ impl Uci {
         let Some(name_at) = parts.iter().position(|p| *p == "name") else {
             return;
         };
-        let Some(value_at) = parts[name_at + 1..]
+
+        let value_at = parts[name_at + 1..]
             .iter()
             .position(|p| *p == "value")
-            .map(|offset| name_at + 1 + offset)
-        else {
+            .map(|offset| name_at + 1 + offset);
+
+        let name_end = value_at.unwrap_or(parts.len());
+        let name = parts[name_at + 1..name_end].join(" ").to_lowercase();
+        let value = value_at
+            .and_then(|at| parts.get(at + 1))
+            .copied()
+            .unwrap_or("");
+
+        // Boutons : pas de champ `value`.
+        match name.as_str() {
+            "clearhash" => {
+                self.searcher.clear_hash();
+                return;
+            }
+            "clearhistory" => {
+                self.searcher.clear_history();
+                return;
+            }
+            "reset" => {
+                self.searcher = Searcher::new();
+                self.elo = 1500;
+                self.hash_mb = 64;
+                self.threads = 1;
+                self.multipv = 1;
+                self.analyse_mode = false;
+                self.limit_strength = true;
+                self.move_delay_ms = 0;
+                self.move_delay_jitter_ms = 0;
+                self.time = TimeConfig::new();
+                self.show_wdl = false;
+                self.debug = false;
+                self.syzygy_path = String::new();
+                self.syzygy_probe_pieces = 6;
+                self.use_nnue = false;
+                self.sprt.reset();
+                self.book = BookConfig::new();
+                self.book_history = Some(Vec::new());
+                self.searcher.elo = self.elo;
+                self.searcher.set_hash_mb(self.hash_mb);
+                return;
+            }
+            _ => {}
+        }
+
+        // Options avancées : recherche, évaluation et temps.
+        // On accepte `EvalMobility`, `eval_mobility` et `eval-mobility`.
+        let key = name.replace('_', "").replace('-', "");
+        if self.book.set(&key, value)
+            || self.searcher.set_param(&key, value)
+            || self.time.set(&key, value)
+        {
             return;
-        };
-        let name = parts[name_at + 1..value_at].join(" ").to_lowercase();
-        let value = parts.get(value_at + 1).copied().unwrap_or("");
+        }
 
         match name.as_str() {
             "elo" | "uci_elo" => {
@@ -407,6 +711,8 @@ impl Uci {
                 }
             }
             "uci_analysemode" => self.analyse_mode = parse_bool(value),
+            "uci_showwdl" => self.show_wdl = parse_bool(value),
+            "debug" => self.debug = parse_bool(value),
             "movedelay" | "delay" | "thinktime" => {
                 if let Ok(v) = value.parse::<u64>() {
                     self.move_delay_ms = v.min(60_000);
@@ -417,9 +723,54 @@ impl Uci {
                     self.move_delay_jitter_ms = v.min(10_000);
                 }
             }
-            // Accepté pour les GUI qui l'envoient, mais la recherche reste mono-thread.
+            // Recherche parallèle : chaque thread explore un bloc des coups
+            // racine et partage la TT. 1 = comportement historique.
             "threads" => {
-                let _ = value;
+                if let Ok(v) = value.parse::<usize>() {
+                    self.threads = v.clamp(1, 64);
+                }
+            }
+            "ponder" => self.ponder = parse_bool(value),
+            "syzygypath" => {
+                self.syzygy_path = value.to_string();
+            }
+            "syzygyproieces" => {
+                if let Ok(v) = value.parse::<u8>() {
+                    self.syzygy_probe_pieces = v.clamp(1, 10);
+                }
+            }
+            "usennue" => self.use_nnue = parse_bool(value),
+            // SPRT : test séquentiel pour comparer la force de deux moteurs.
+            "sprtelo0" => {
+                if let Ok(v) = value.parse::<f64>() {
+                    let p = self.sprt.params;
+                    self.sprt.update_params(v, p.elo1, p.alpha, p.beta);
+                }
+            }
+            "sprtelo1" => {
+                if let Ok(v) = value.parse::<f64>() {
+                    let p = self.sprt.params;
+                    self.sprt.update_params(p.elo0, v, p.alpha, p.beta);
+                }
+            }
+            "sprtalpha" => {
+                if let Ok(v) = value.parse::<f64>() {
+                    let p = self.sprt.params;
+                    self.sprt.update_params(p.elo0, p.elo1, v / 100.0, p.beta);
+                }
+            }
+            "sprtbeta" => {
+                if let Ok(v) = value.parse::<f64>() {
+                    let p = self.sprt.params;
+                    self.sprt.update_params(p.elo0, p.elo1, p.alpha, v / 100.0);
+                }
+            }
+            "sprtmodel" => {
+                self.sprt.params.model = if value.eq_ignore_ascii_case("elo") {
+                    SprtModel::Elo
+                } else {
+                    SprtModel::Elo
+                };
             }
             _ => {}
         }
@@ -433,8 +784,11 @@ impl Uci {
         let mut time_remaining: Option<u64> = None;
         let mut increment: u64 = 0;
         let mut movetime: Option<u64> = None;
-        let mut moves_to_go: u64 = 30;
+        let mut moves_to_go: u64 = self.time.moves_to_go_default;
+        let mut node_limit: Option<u64> = None;
+        let mut searchmoves: Vec<&str> = Vec::new();
         let mut infinite = false;
+        let mut ponder = false;
 
         let mut i = 0;
         while i < parts.len() {
@@ -487,9 +841,29 @@ impl Uci {
                     infinite = true;
                     i += 1;
                 }
-                // `nodes`, `mate`, `searchmoves`, `ponder` : ignorés sans casser le parser.
+                "nodes" => {
+                    node_limit = parts.get(i + 1).and_then(|s| s.parse().ok());
+                    i += 2;
+                }
+                "searchmoves" => {
+                    i += 1;
+                    while i < parts.len() && looks_like_uci_move(parts[i]) {
+                        searchmoves.push(parts[i]);
+                        i += 1;
+                    }
+                }
+                "ponder" => {
+                    ponder = true;
+                    i += 1;
+                }
+                // `mate` : ignoré sans casser le parser.
                 _ => i += 1,
             }
+        }
+
+        // Le ponder n'a de sens que si l'option UCI `Ponder` est activée.
+        if ponder && self.ponder {
+            self.expect_ponder = true;
         }
 
         if legal_moves(&self.board).is_empty() {
@@ -499,7 +873,27 @@ impl Uci {
 
         let mut searcher = self.searcher.clone();
         searcher.stop = false;
+        searcher.threads = self.threads;
         searcher.multi_pv = multipv;
+        if let Some(n) = node_limit {
+            searcher.cfg.node_limit = n;
+        }
+        let allowed_moves: Option<Vec<Move>> = if searchmoves.is_empty() {
+            None
+        } else {
+            let moves: Vec<Move> = searchmoves
+                .iter()
+                .filter_map(|s| parse_uci_move(&self.board, s))
+                .collect();
+            if moves.is_empty() {
+                None
+            } else {
+                Some(moves)
+            }
+        };
+        if let Some(ref allowed) = allowed_moves {
+            searcher.set_root_moves(allowed.clone());
+        }
 
         if self.analyse_mode || infinite {
             searcher.elo = 9999;
@@ -509,16 +903,30 @@ impl Uci {
             searcher.elo = 9999;
         }
 
+        // Pour `go infinite`, on ne force aucune profondeur : le moteur cherche
+        // jusqu'à ce que `stop` arrive (via should_stop()). Forcer une grande
+        // profondeur rendrait le moteur non réactif à `stop`.
         searcher.forced_depth = if infinite {
-            Some(INFINITE_DEPTH)
+            None
         } else {
             depth
         };
 
+        // Tablebases Syzygy : activer si un chemin est configuré.
+        if !self.syzygy_path.is_empty() {
+            searcher.syzygy = Some(crate::syzygy::SyzygyTable::new(SyzygyConfig {
+                path: PathBuf::from(&self.syzygy_path),
+                probe_pieces: self.syzygy_probe_pieces,
+            }));
+        }
+
+        // NNUE : activer l'évaluation par réseau de neuraux (HalfKP).
+        searcher.use_nnue = self.use_nnue;
+
         // Délai de réflexion : dérivé de l'ELO par défaut, ou fixé par MoveDelay
         // (0 = auto). MoveDelayJitter ajoute une plage aléatoire au délai.
         let base_delay = if self.move_delay_ms == 0 {
-            elo_delay_ms(searcher.elo)
+            self.time.delay_ms(searcher.elo)
         } else {
             self.move_delay_ms
         };
@@ -529,27 +937,119 @@ impl Uci {
             (None, None)
         } else if movetime.is_some() {
             // `movetime` explicite : on ne dépasse jamais le budget demandé.
-            let budget = allocate_time_ms(movetime, None, 0, moves_to_go).unwrap_or(0);
+            let budget = self
+                .time
+                .allocate_time_ms(movetime, None, 0, moves_to_go)
+                .unwrap_or(0);
             (Some(budget), Some(delay.min(budget)))
         } else if let Some(remaining) = time_remaining {
-            let allocated =
-                allocate_time_ms(None, Some(remaining), increment, moves_to_go).unwrap_or(0);
-            // On peut prendre plus de temps que le budget serré, mais jamais plus de
-            // 40 % du temps restant pour éviter de perdre au chrono.
-            let cap = remaining.saturating_mul(40) / 100;
-            let wait = delay.min(cap);
-            (Some(allocated.max(wait)), Some(wait))
+            let (allocated, wait) =
+                clock_budget(&self.time, remaining, increment, moves_to_go, delay);
+            (Some(allocated), Some(wait))
         } else {
             // `go depth X` sans temps : on applique juste le délai.
             (None, Some(delay))
         };
         searcher.min_time_ms = min_wait;
 
+        if self.debug {
+            self.send(
+                out,
+                &format!(
+                    "info string elo {} threads {} simd {} depth {:?} floor {} ceiling {} delay {} ms limit {:?} tt {} lmr {} null {} pvs {} quiesce {} nodes_limit {} sprt_games {} sprt_score {:.4} sprt_lr {:.4} sprt_decision {}",
+                    searcher.elo,
+                    searcher.threads,
+                    crate::simd::backend(),
+                    searcher.forced_depth,
+                    searcher.cfg.depth_floor,
+                    searcher.cfg.depth_ceiling,
+                    delay,
+                    limit,
+                    searcher.cfg.use_tt,
+                    self.sprt.games(),
+                    self.sprt.score(),
+                    self.sprt.likelihood_ratio(),
+                    match self.sprt.decision() {
+                        SprtDecision::AcceptH0 => "H0",
+                        SprtDecision::AcceptH1 => "H1",
+                        SprtDecision::Continue => "continue",
+                    },
+                    searcher.cfg.use_lmr,
+                    searcher.cfg.use_null_move,
+                    searcher.cfg.use_pvs,
+                    searcher.cfg.use_quiescence,
+                    searcher.cfg.node_limit,
+                ),
+            );
+        }
+
         let abort = Arc::new(AtomicBool::new(false));
+        let (result_tx, result_rx) = mpsc::channel::<SearchResult>();
+
+        // Livre d'ouvertures : seulement en partie (pas en analyse, ni pour un
+        // `go depth` / `go nodes` explicite), et seulement sur une position
+        // atteinte depuis `startpos`. Le délai « humain » reste respecté.
+        let book_move = if !infinite
+            && !self.analyse_mode
+            && depth.is_none()
+            && node_limit.is_none()
+            && multipv == 1
+        {
+            self.book_history
+                .as_deref()
+                .and_then(|history| {
+                    self.book
+                        .probe(history, self.searcher.cfg.random_seed)
+                })
+                .and_then(|uci| parse_uci_move(&self.board, &uci))
+                .filter(|mv| {
+                    allowed_moves
+                        .as_ref()
+                        .map(|allowed| allowed.contains(mv))
+                        .unwrap_or(true)
+                })
+        } else {
+            None
+        };
+
+        if let Some(mv) = book_move {
+            if self.debug {
+                self.send(
+                    out,
+                    &format!("info string book {}", move_to_uci(&mv)),
+                );
+            }
+            self.running = Some(RunningSearch {
+                result_rx,
+                abort: Arc::clone(&abort),
+                multipv: 1,
+            });
+            thread::spawn(move || {
+                let start = std::time::Instant::now();
+                let wait = min_wait.unwrap_or(0);
+                while !abort.load(Ordering::Relaxed)
+                    && start.elapsed().as_millis() < wait as u128
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let result = SearchResult {
+                    best_move: Some(mv),
+                    best_score: 0.0,
+                    depth: 0,
+                    nodes: 0,
+                    time_ms: start.elapsed().as_millis(),
+                    root_scored: vec![(mv, 0.0)],
+                    tt_probes: 0,
+                    tt_hits: 0,
+                };
+                let _ = result_tx.send(result);
+            });
+            return;
+        }
+
         searcher.abort = Some(Arc::clone(&abort));
 
         let board = self.board;
-        let (result_tx, result_rx) = mpsc::channel::<SearchResult>();
         thread::spawn(move || {
             let result = searcher.search(&board, limit);
             let _ = result_tx.send(result);
@@ -559,6 +1059,42 @@ impl Uci {
             result_rx,
             abort,
             multipv,
+        });
+    }
+
+    /// Lance une recherche de fond (ponder) sur la position après le coup
+    /// attendu. Aucun `bestmove` n'est envoyé à sa fin naturelle : seule
+    /// `ponderhit` (ou `stop`) peut y mettre un terme.
+    fn start_ponder(&mut self) {
+        let Some(ponder_mv) = self.ponder_move else {
+            return;
+        };
+        let mut board = self.board;
+        board.make_move(&ponder_mv);
+
+        let mut searcher = self.searcher.clone();
+        searcher.stop = false;
+        searcher.threads = self.threads;
+        searcher.multi_pv = 1;
+        searcher.elo = 9999;
+        searcher.forced_depth = None;
+        searcher.min_time_ms = None;
+        searcher.cfg.node_limit = 0;
+
+        let abort = Arc::new(AtomicBool::new(false));
+        searcher.abort = Some(Arc::clone(&abort));
+
+        let (result_tx, result_rx) = mpsc::channel::<SearchResult>();
+        let board_for_thread = board;
+        thread::spawn(move || {
+            let result = searcher.search(&board_for_thread, None);
+            let _ = result_tx.send(result);
+        });
+
+        self.ponder_search = Some(RunningSearch {
+            result_rx,
+            abort,
+            multipv: 1,
         });
     }
 }
@@ -598,9 +1134,11 @@ mod tests {
         uci.cmd_setoption("name UCI_LimitStrength value false".split_whitespace());
         uci.cmd_setoption("name MoveDelay value 2500".split_whitespace());
         uci.cmd_setoption("name MoveDelayJitter value 500".split_whitespace());
+        uci.cmd_setoption("name Threads value 4".split_whitespace());
 
         assert_eq!(uci.elo, 2100);
         assert_eq!(uci.hash_mb, 32);
+        assert_eq!(uci.threads, 4);
         assert_eq!(uci.multipv, 3);
         assert!(uci.analyse_mode);
         assert!(!uci.limit_strength);
@@ -610,21 +1148,23 @@ mod tests {
 
     #[test]
     fn uci_elo_delay_is_slower_for_weak_players() {
-        assert_eq!(elo_delay_ms(200), 2333);
-        assert!(elo_delay_ms(200) > elo_delay_ms(1500));
-        assert!(elo_delay_ms(1500) > elo_delay_ms(2800));
-        assert!(elo_delay_ms(2800) > elo_delay_ms(9999));
-        assert!(elo_delay_ms(1) <= 5_000);
-        assert!(elo_delay_ms(9999) >= 100);
+        let time = TimeConfig::new();
+        assert_eq!(time.delay_ms(200), 2333);
+        assert!(time.delay_ms(200) > time.delay_ms(1500));
+        assert!(time.delay_ms(1500) > time.delay_ms(2800));
+        assert!(time.delay_ms(2800) > time.delay_ms(9999));
+        assert!(time.delay_ms(1) <= 5_000);
+        assert!(time.delay_ms(9999) >= 100);
         assert_eq!(jitter_ms(0), 0);
         assert!(jitter_ms(500) <= 500);
     }
 
     #[test]
     fn uci_elo_delay_is_monotonic_over_full_range() {
+        let time = TimeConfig::new();
         let mut last = u64::MAX;
         for elo in 1..=9999u32 {
-            let d = elo_delay_ms(elo);
+            let d = time.delay_ms(elo);
             assert!((100..=5_000).contains(&d), "délai hors bornes à {}: {}", elo, d);
             assert!(d <= last, "le délai remonte à {}", elo);
             last = d;
@@ -671,9 +1211,88 @@ mod tests {
 
     #[test]
     fn uci_time_allocation_uses_movetime_and_movestogo() {
-        assert_eq!(allocate_time_ms(Some(1000), None, 0, 30), Some(950));
-        let t = allocate_time_ms(None, Some(30_000), 1_000, 10).unwrap();
+        let time = TimeConfig::new();
+        assert_eq!(time.allocate_time_ms(Some(1000), None, 0, 30), Some(950));
+        let t = time.allocate_time_ms(None, Some(30_000), 1_000, 10).unwrap();
         assert!(t > 0 && t < 30_000 / 10 + 500);
-        assert_eq!(allocate_time_ms(None, None, 0, 30), None);
+        assert_eq!(time.allocate_time_ms(None, None, 0, 30), None);
+    }
+
+    #[test]
+    fn uci_blitz_delay_never_exceeds_allocation() {
+        let time = TimeConfig::new();
+        let delay = time.delay_ms(1500);
+        let (limit, wait) = clock_budget(&time, 5_000, 50, 30, delay);
+        let allocated = time.allocate_time_ms(None, Some(5_000), 50, 30).unwrap();
+        assert_eq!(limit, allocated);
+        assert!(wait <= limit, "wait={} limit={}", wait, limit);
+        assert!(limit < 1_000, "budget blitz trop long : {} ms", limit);
+    }
+
+    #[test]
+    fn uci_advanced_options_reach_the_right_structures() {
+        let mut uci = Uci::new();
+        uci.cmd_setoption("name UseTT value false".split_whitespace());
+        uci.cmd_setoption("name LMRMinDepth value 6".split_whitespace());
+        uci.cmd_setoption("name EvalMobility value 200".split_whitespace());
+        uci.cmd_setoption("name ValueQueen value 1100".split_whitespace());
+        uci.cmd_setoption("name MoveOverhead value 500".split_whitespace());
+        uci.cmd_setoption("name DelayCapPct value 20".split_whitespace());
+        uci.cmd_setoption("name UCI_ShowWDL value true".split_whitespace());
+        uci.cmd_setoption("name Contempt value 25".split_whitespace());
+
+        assert!(!uci.searcher.cfg.use_tt);
+        assert_eq!(uci.searcher.cfg.lmr_min_depth, 6);
+        assert_eq!(uci.searcher.eval.mobility_pct, 200);
+        assert_eq!(uci.searcher.eval.queen_value, 1100);
+        assert_eq!(uci.time.move_overhead_ms, 500);
+        assert_eq!(uci.time.delay_cap_pct, 20);
+        assert!(uci.show_wdl);
+        assert_eq!(uci.searcher.cfg.contempt, 25);
+    }
+
+    #[test]
+    fn uci_buttons_and_reset_work() {
+        let mut uci = Uci::new();
+        uci.cmd_setoption("name UseLMR value false".split_whitespace());
+        uci.cmd_setoption("name Threads value 8".split_whitespace());
+        uci.cmd_setoption("name ClearHash".split_whitespace());
+        uci.cmd_setoption("name ClearHistory".split_whitespace());
+        assert!(!uci.searcher.cfg.use_lmr);
+        assert_eq!(uci.threads, 8);
+        uci.cmd_setoption("name Reset".split_whitespace());
+        assert!(uci.searcher.cfg.use_lmr);
+        assert_eq!(uci.elo, 1500);
+        assert_eq!(uci.threads, 1);
+        assert_eq!(uci.time.move_overhead_ms, 50);
+    }
+
+    #[test]
+    fn uci_announces_all_advanced_options() {
+        let options: Vec<String> = Searcher::uci_options()
+            .into_iter()
+            .chain(TimeConfig::uci_options())
+            .collect();
+        let all = options.join("\n");
+        assert!(all.contains("option name UseTT type check"));
+        assert!(all.contains("option name EvalMobility type spin"));
+        assert!(all.contains("option name MoveOverhead type spin"));
+        assert!(options.len() >= 60);
+    }
+
+    #[test]
+    fn parse_uci_move_rejects_illegal_moves() {
+        let board = Board::new();
+        assert!(parse_uci_move(&board, "e2e4").is_some());
+        assert!(parse_uci_move(&board, "e2e5").is_none());
+        assert!(parse_uci_move(&board, "depth").is_none());
+    }
+
+    #[test]
+    fn wdl_percentages_always_sum_to_100() {
+        for cp in [-2000.0, -500.0, 0.0, 100.0, 500.0, 2000.0] {
+            let (w, d, l) = wdl_from_cp(cp);
+            assert_eq!(w + d + l, 100, "WDL à {}", cp);
+        }
     }
 }

@@ -1,5 +1,11 @@
-use crate::board::{Board, Color, Move, PieceType};
+use crate::bits::{
+    bishop_attacks, pop_lsb, queen_attacks, rook_attacks, square_bit, FILE_MASKS, KNIGHT_ATTACKS,
+    PASSED_PAWN_MASK,
+};
+use crate::board::{color_index, Board, Color, Move, PieceType};
+use crate::config::EvalConfig;
 use crate::move_gen::legal_moves;
+use crate::simd;
 
 pub const SCORE_MIN: f64 = 1.0;
 pub const SCORE_MAX: f64 = 100.0;
@@ -12,7 +18,7 @@ const ROOK_VALUE: f64 = 500.0;
 const QUEEN_VALUE: f64 = 900.0;
 const KING_VALUE: f64 = 20000.0;
 
-const PHASE_MAX: i32 = 24; // 2 dames (4) + 2 tours (2) + 2 fous (1) + 2 cavaliers (1)
+pub(crate) const PHASE_MAX: i32 = 24; // 2 dames (4) + 2 tours (2) + 2 fous (1) + 2 cavaliers (1)
 
 const BISHOP_MG: [i32; 8] = [0, 0, 15, 25, 25, 15, 0, 0];
 const BISHOP_EG: [i32; 8] = [0, 8, 16, 24, 24, 16, 8, 0];
@@ -28,25 +34,6 @@ pub fn piece_value(kind: PieceType) -> f64 {
     }
 }
 
-fn kind_index(kind: PieceType) -> usize {
-    match kind {
-        PieceType::Pawn => 0,
-        PieceType::Knight => 1,
-        PieceType::Bishop => 2,
-        PieceType::Rook => 3,
-        PieceType::Queen => 4,
-        PieceType::King => 5,
-    }
-}
-
-fn color_index(color: Color) -> usize {
-    if color == Color::White {
-        0
-    } else {
-        1
-    }
-}
-
 fn sign_of(color: Color) -> i32 {
     if color == Color::White {
         1
@@ -55,198 +42,27 @@ fn sign_of(color: Color) -> i32 {
     }
 }
 
-fn material_value(kind: PieceType, endgame: bool) -> i32 {
-    match (kind, endgame) {
-        (PieceType::Pawn, false) => 100,
-        (PieceType::Pawn, true) => 120,
-        (PieceType::Knight, false) => 320,
-        (PieceType::Knight, true) => 310,
-        (PieceType::Bishop, false) => 330,
-        (PieceType::Bishop, true) => 340,
-        (PieceType::Rook, false) => 500,
-        (PieceType::Rook, true) => 540,
-        (PieceType::Queen, false) => 900,
-        (PieceType::Queen, true) => 980,
-        // Le roi est toujours présent des deux côtés : sa valeur s'annule.
-        (PieceType::King, _) => 0,
-    }
-}
-
-fn phase_value(kind: PieceType) -> i32 {
-    match kind {
-        PieceType::Knight | PieceType::Bishop => 1,
-        PieceType::Rook => 2,
-        PieceType::Queen => 4,
-        _ => 0,
-    }
-}
-
-/// Tables case-pièce générées une fois pour toutes (orientation Blanche).
-/// Les Noirs utilisent la case miroir `sq ^ 56`.
-const fn build_pst(kind: u8, endgame: bool) -> [i32; 64] {
-    let mut table = [0i32; 64];
-    let mut sq = 0usize;
-    while sq < 64 {
-        let r = (sq / 8) as i32;
-        let f = (sq % 8) as i32;
-        let center_file = if f < 4 { f } else { 7 - f };
-        let center_rank = if r < 4 { r } else { 7 - r };
-        let king_dist = if f > 4 { f - 4 } else { 4 - f };
-
-        table[sq] = match kind {
-            // Pions : avancer et occuper le centre vaut de plus en plus en finale.
-            0 => {
-                if endgame {
-                    r * 11 + center_file * 3
-                } else {
-                    r * 5 + center_file * 5
-                }
-            }
-            // Cavaliers : le centre est roi, les bords sont mauvais.
-            1 => {
-                if endgame {
-                    2 + center_file * 5 + center_rank * 3
-                } else {
-                    4 + center_file * 7 + center_rank * 4 - if center_file == 0 { 8 } else { 0 }
-                }
-            }
-            // Fous : un peu moins dépendants du centre que les cavaliers.
-            2 => {
-                if endgame {
-                    3 + center_file * 4 + center_rank * 4
-                } else {
-                    4 + center_file * 4 + center_rank * 3
-                }
-            }
-            // Tours : rester sur la première rangée au milieu de jeu, se centraliser en finale.
-            3 => {
-                if endgame {
-                    center_file * 3 + r
-                } else {
-                    (if r == 0 { 8 } else { 0 }) + center_file * 2
-                }
-            }
-            // Dames : centre modéré, activité en finale.
-            4 => {
-                if endgame {
-                    center_file * 3 + center_rank * 3
-                } else {
-                    center_file * 2 + center_rank
-                }
-            }
-            // Rois : abri au milieu de jeu, activité en finale.
-            _ => {
-                if endgame {
-                    r * 7 + center_file * 4
-                } else if r == 0 {
-                    12 - king_dist * 2
-                } else {
-                    -(r * 10 + center_file * 5)
-                }
-            }
-        };
-        sq += 1;
-    }
-    table
-}
-
-static PST_MG: [[i32; 64]; 6] = [
-    build_pst(0, false),
-    build_pst(1, false),
-    build_pst(2, false),
-    build_pst(3, false),
-    build_pst(4, false),
-    build_pst(5, false),
-];
-
-static PST_EG: [[i32; 64]; 6] = [
-    build_pst(0, true),
-    build_pst(1, true),
-    build_pst(2, true),
-    build_pst(3, true),
-    build_pst(4, true),
-    build_pst(5, true),
-];
-
-fn pst_value(kind: PieceType, sq: u8, color: Color, endgame: bool) -> i32 {
-    let idx = kind_index(kind);
-    let table = if endgame { &PST_EG[idx] } else { &PST_MG[idx] };
-    let table_sq = if color == Color::White {
-        sq as usize
-    } else {
-        (sq as usize) ^ 56
+fn material_value(kind: PieceType, endgame: bool, cfg: &EvalConfig) -> i32 {
+    let mg = match kind {
+        PieceType::Pawn => cfg.pawn_value,
+        PieceType::Knight => cfg.knight_value,
+        PieceType::Bishop => cfg.bishop_value,
+        PieceType::Rook => cfg.rook_value,
+        PieceType::Queen => cfg.queen_value,
+        PieceType::King => 0, // toujours présent des deux côtés : sa valeur s'annule.
     };
-    table[table_sq]
+    let eg = match kind {
+        PieceType::Pawn => cfg.pawn_value + 20,
+        PieceType::Knight => cfg.knight_value - 10,
+        PieceType::Bishop => cfg.bishop_value + 10,
+        PieceType::Rook => cfg.rook_value + 40,
+        PieceType::Queen => cfg.queen_value + 80,
+        PieceType::King => 0,
+    };
+    EvalConfig::scale(if endgame { eg } else { mg }, cfg.material_pct)
 }
 
-const KNIGHT_DIRS: [(i8, i8); 8] = [
-    (-2, -1),
-    (-2, 1),
-    (-1, -2),
-    (-1, 2),
-    (1, -2),
-    (1, 2),
-    (2, -1),
-    (2, 1),
-];
-const BISHOP_DIRS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
-const ROOK_DIRS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-const QUEEN_DIRS: [(i8, i8); 8] = [
-    (1, 0),
-    (-1, 0),
-    (0, 1),
-    (0, -1),
-    (1, 1),
-    (1, -1),
-    (-1, 1),
-    (-1, -1),
-];
-
-fn ray_mobility(board: &Board, sq: u8, dirs: &[(i8, i8)]) -> i32 {
-    let mut count = 0;
-    for &(dr, df) in dirs {
-        let mut r = board.row(sq) as i8 + dr;
-        let mut f = board.col(sq) as i8 + df;
-        while (0..8).contains(&r) && (0..8).contains(&f) {
-            let to = board.square_index(r as u8, f as u8);
-            match board.get(to) {
-                None => count += 1,
-                Some(p) => {
-                    if p.color != board.get(sq).map(|own| own.color).unwrap_or(board.turn) {
-                        count += 1;
-                    }
-                    break;
-                }
-            }
-            r += dr;
-            f += df;
-        }
-    }
-    count
-}
-
-fn mobility_count(board: &Board, sq: u8, piece: crate::board::Piece) -> i32 {
-    match piece.kind {
-        PieceType::Pawn | PieceType::King => 0,
-        PieceType::Knight => KNIGHT_DIRS
-            .iter()
-            .filter(|&&(dr, df)| {
-                let r = board.row(sq) as i8 + dr;
-                let f = board.col(sq) as i8 + df;
-                (0..8).contains(&r) && (0..8).contains(&f)
-                    && board
-                        .get(board.square_index(r as u8, f as u8))
-                        .map(|p| p.color != piece.color)
-                        .unwrap_or(true)
-            })
-            .count() as i32,
-        PieceType::Bishop => ray_mobility(board, sq, &BISHOP_DIRS),
-        PieceType::Rook => ray_mobility(board, sq, &ROOK_DIRS),
-        PieceType::Queen => ray_mobility(board, sq, &QUEEN_DIRS),
-    }
-}
-
-fn pawn_structure(board: &Board, pawn_files: &[[i32; 8]; 2]) -> (i32, i32) {
+fn pawn_structure(board: &Board, pawn_files: &[[i32; 8]; 2], cfg: &EvalConfig) -> (i32, i32) {
     let mut mg = 0;
     let mut eg = 0;
 
@@ -257,82 +73,78 @@ fn pawn_structure(board: &Board, pawn_files: &[[i32; 8]; 2]) -> (i32, i32) {
         let mut color_mg = 0;
         let mut color_eg = 0;
 
-        for sq in 0..64u8 {
-            let Some(piece) = board.get(sq) else {
-                continue;
-            };
-            if piece.color != color || piece.kind != PieceType::Pawn {
-                continue;
-            }
-
-            let file = board.col(sq) as usize;
-            let row = board.row(sq);
-
-            // Pions doublés.
-            if pawn_files[ci][file] > 1 {
-                color_mg -= 10;
-                color_eg -= 15;
-            }
-
-            // Pions isolés.
-            let neighbors = (file > 0 && pawn_files[ci][file - 1] > 0)
-                || (file < 7 && pawn_files[ci][file + 1] > 0);
-            if !neighbors {
-                color_mg -= 12;
-                color_eg -= 18;
-            }
-
-            // Pions passés : aucun pion adverse sur les colonnes voisines devant lui.
-            let mut passed = true;
-            for other in 0..64u8 {
-                if let Some(other_piece) = board.get(other) {
-                    if other_piece.color == enemy && other_piece.kind == PieceType::Pawn {
-                        let other_file = board.col(other) as i32;
-                        let other_row = board.row(other);
-                        let adjacent_file = (other_file - file as i32).abs() <= 1;
-                        let ahead = if color == Color::White {
-                            other_row > row
-                        } else {
-                            other_row < row
-                        };
-                        if adjacent_file && ahead {
-                            passed = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if passed {
-                let relative = if color == Color::White {
-                    row as usize
-                } else {
-                    7 - row as usize
-                };
-                color_mg += BISHOP_MG[relative];
-                color_eg += BISHOP_EG[relative];
-            }
+        let mut pawns = board.piece_bb(PieceType::Pawn) & board.color_bb(color);
+        let enemy_pawns_bb = board.piece_bb(PieceType::Pawn) & board.color_bb(enemy);
+        let mut squares = [0u8; 64];
+        let mut count = 0usize;
+        while let Some(sq) = pop_lsb(&mut pawns) {
+            squares[count] = sq;
+            count += 1;
         }
 
-        mg += s * color_mg;
-        eg += s * color_eg;
+        // Les tests « pion passé » sont regroupés par 4 : un seul AND
+        // vectorisé par paquet au lieu d'une boucle imbriquée par pion.
+        let mut i = 0usize;
+        while i < count {
+            let batch = (count - i).min(4);
+            let mut blockers = [0u64; 4];
+            for k in 0..batch {
+                blockers[k] = enemy_pawns_bb & PASSED_PAWN_MASK[ci][squares[i + k] as usize];
+            }
+            let blocked = simd::any_nonzero4(&blockers);
+
+            for k in 0..batch {
+                let sq = squares[i + k];
+                let file = board.col(sq) as usize;
+                let row = board.row(sq);
+
+                // Pions doublés.
+                if pawn_files[ci][file] > 1 {
+                    color_mg -= EvalConfig::scale(10, cfg.doubled_pawn_pct);
+                    color_eg -= EvalConfig::scale(15, cfg.doubled_pawn_pct);
+                }
+
+                // Pions isolés.
+                let neighbors = (file > 0 && pawn_files[ci][file - 1] > 0)
+                    || (file < 7 && pawn_files[ci][file + 1] > 0);
+                if !neighbors {
+                    color_mg -= EvalConfig::scale(12, cfg.isolated_pawn_pct);
+                    color_eg -= EvalConfig::scale(18, cfg.isolated_pawn_pct);
+                }
+
+                // Pions passés : aucun pion adverse sur les colonnes voisines devant lui.
+                if blocked & (1 << k) == 0 {
+                    let relative = if color == Color::White {
+                        row as usize
+                    } else {
+                        7 - row as usize
+                    };
+                    color_mg += EvalConfig::scale(BISHOP_MG[relative], cfg.passed_pawn_pct);
+                    color_eg += EvalConfig::scale(BISHOP_EG[relative], cfg.passed_pawn_pct);
+                }
+            }
+            i += batch;
+        }
+
+        mg += EvalConfig::scale(s * color_mg, cfg.pawn_structure_pct);
+        eg += EvalConfig::scale(s * color_eg, cfg.pawn_structure_pct);
     }
 
     (mg, eg)
 }
 
-fn rook_file_bonus(board: &Board, pawn_files: &[[i32; 8]; 2]) -> (i32, i32) {
+fn rook_file_bonus(board: &Board, pawn_files: &[[i32; 8]; 2], cfg: &EvalConfig) -> (i32, i32) {
     let mut mg = 0;
     let mut eg = 0;
+    let rooks = board.piece_bb(PieceType::Rook);
 
-    for sq in 0..64u8 {
-        if let Some(piece) = board.get(sq) {
-            if piece.kind != PieceType::Rook {
-                continue;
-            }
-            let ci = color_index(piece.color);
-            let enemy = 1 - ci;
+    for color in [Color::White, Color::Black] {
+        let ci = color_index(color);
+        let enemy = 1 - ci;
+        let s = sign_of(color);
+        let mut pieces = rooks & board.color_bb(color);
+        while let Some(sq) = pop_lsb(&mut pieces) {
             let file = board.col(sq) as usize;
-            let s = sign_of(piece.color);
             let bonus = if pawn_files[ci][file] == 0 {
                 if pawn_files[enemy][file] == 0 {
                     (25, 10) // colonne ouverte
@@ -342,50 +154,93 @@ fn rook_file_bonus(board: &Board, pawn_files: &[[i32; 8]; 2]) -> (i32, i32) {
             } else {
                 (0, 0)
             };
-            mg += s * bonus.0;
-            eg += s * bonus.1;
+            mg += EvalConfig::scale(s * bonus.0, cfg.rook_file_pct);
+            eg += EvalConfig::scale(s * bonus.1, cfg.rook_file_pct);
         }
     }
     (mg, eg)
 }
 
-fn bishop_pair_bonus(board: &Board, bishops: &[i32; 2]) -> (i32, i32) {
+fn bishop_pair_bonus(board: &Board, bishops: &[i32; 2], cfg: &EvalConfig) -> (i32, i32) {
     let mut mg = 0;
     let mut eg = 0;
     for color in [Color::White, Color::Black] {
         if bishops[color_index(color)] >= 2 {
             let s = sign_of(color);
-            mg += s * 30;
-            eg += s * 45;
+            mg += EvalConfig::scale(s * 30, cfg.bishop_pair_pct);
+            eg += EvalConfig::scale(s * 45, cfg.bishop_pair_pct);
         }
     }
     let _ = board;
     (mg, eg)
 }
 
-fn mobility_bonus(board: &Board) -> (i32, i32) {
+fn mobility_bonus(board: &Board, cfg: &EvalConfig) -> (i32, i32) {
     let mut mg = 0;
     let mut eg = 0;
+    let occupied = board.occupied();
+    let white = board.color_bb(Color::White);
+    let black = board.color_bb(Color::Black);
+    let kinds = [
+        PieceType::Knight,
+        PieceType::Bishop,
+        PieceType::Rook,
+        PieceType::Queen,
+    ];
 
-    for sq in 0..64u8 {
-        if let Some(piece) = board.get(sq) {
-            let mobility = mobility_count(board, sq, piece);
-            let (bonus_mg, bonus_eg) = match piece.kind {
-                PieceType::Knight => (mobility * 4, mobility * 5),
-                PieceType::Bishop => (mobility * 4, mobility * 5),
-                PieceType::Rook => (mobility * 2, mobility * 3),
-                PieceType::Queen => (mobility, mobility * 2),
-                _ => (0, 0),
-            };
-            let s = sign_of(piece.color);
-            mg += s * bonus_mg;
-            eg += s * bonus_eg;
+    // On regroupe les pièces du même type (toutes couleurs confondues) par
+    // paquets de 4 : les masques d'attaque sont comptés en SIMD.
+    for &kind in &kinds {
+        let mut squares = [0u8; 64];
+        let mut signs = [0i32; 64];
+        let mut count = 0usize;
+        for color in [Color::White, Color::Black] {
+            let s = sign_of(color);
+            let mut pieces = board.piece_bb(kind) & board.color_bb(color);
+            while let Some(sq) = pop_lsb(&mut pieces) {
+                squares[count] = sq;
+                signs[count] = s;
+                count += 1;
+            }
+        }
+
+        let mut i = 0usize;
+        while i < count {
+            let batch = (count - i).min(4);
+            let mut masks = [0u64; 4];
+            for k in 0..batch {
+                let sq = squares[i + k];
+                let own = if signs[i + k] > 0 { white } else { black };
+                let targets = match kind {
+                    PieceType::Knight => KNIGHT_ATTACKS[sq as usize],
+                    PieceType::Bishop => bishop_attacks(sq, occupied),
+                    PieceType::Rook => rook_attacks(sq, occupied),
+                    PieceType::Queen => queen_attacks(sq, occupied),
+                    _ => 0,
+                };
+                masks[k] = targets & !own;
+            }
+            let counts = simd::popcount4(&masks);
+
+            for k in 0..batch {
+                let mobility = counts[k] as i32;
+                let (bonus_mg, bonus_eg) = match kind {
+                    PieceType::Knight | PieceType::Bishop => (mobility * 4, mobility * 5),
+                    PieceType::Rook => (mobility * 2, mobility * 3),
+                    PieceType::Queen => (mobility, mobility * 2),
+                    _ => (0, 0),
+                };
+                let s = signs[i + k];
+                mg += EvalConfig::scale(s * bonus_mg, cfg.mobility_pct);
+                eg += EvalConfig::scale(s * bonus_eg, cfg.mobility_pct);
+            }
+            i += batch;
         }
     }
     (mg, eg)
 }
 
-fn king_safety(board: &Board, queens: &[i32; 2]) -> (i32, i32) {
+fn king_safety(board: &Board, queens: &[i32; 2], cfg: &EvalConfig) -> (i32, i32) {
     let mut mg = 0;
     let mut eg = 0;
 
@@ -396,6 +251,7 @@ fn king_safety(board: &Board, queens: &[i32; 2]) -> (i32, i32) {
         let king_row = board.row(king_sq) as i8;
         let king_file = board.col(king_sq) as i8;
         let dir = if color == Color::White { 1 } else { -1 };
+        let own_pawns = board.piece_bb(PieceType::Pawn) & board.color_bb(color);
 
         let mut missing_shield = 0;
         for df in [-1i8, 0, 1] {
@@ -410,11 +266,7 @@ fn king_safety(board: &Board, queens: &[i32; 2]) -> (i32, i32) {
                     continue;
                 }
                 let sq = board.square_index(row as u8, file as u8);
-                if board
-                    .get(sq)
-                    .map(|p| p.color == color && p.kind == PieceType::Pawn)
-                    .unwrap_or(false)
-                {
+                if own_pawns & square_bit(sq) != 0 {
                     shielded = true;
                     break;
                 }
@@ -430,85 +282,159 @@ fn king_safety(board: &Board, queens: &[i32; 2]) -> (i32, i32) {
         let home_square = if color == Color::White { 4 } else { 60 };
         let home_bonus = if king_sq == home_square { 8 } else { 0 };
 
-        mg += s * (home_bonus - mg_penalty);
-        eg += s * (home_bonus / 2 - eg_penalty);
+        mg += EvalConfig::scale(s * (home_bonus - mg_penalty), cfg.king_safety_pct);
+        eg += EvalConfig::scale(s * (home_bonus / 2 - eg_penalty), cfg.king_safety_pct);
     }
     (mg, eg)
 }
 
-fn threat_bonus(board: &Board) -> (i32, i32) {
+fn threat_bonus(board: &Board, cfg: &EvalConfig) -> (i32, i32) {
     let mut mg = 0;
     let mut eg = 0;
 
-    for sq in 0..64u8 {
-        if let Some(victim) = board.get(sq) {
-            if matches!(victim.kind, PieceType::Pawn | PieceType::King) {
-                continue;
-            }
-            let attacker = victim.color.opposite();
+    let pawns_and_kings = board.piece_bb(PieceType::Pawn) | board.piece_bb(PieceType::King);
+
+    for color in [Color::White, Color::Black] {
+        let attacker = color.opposite();
+        let s = sign_of(attacker);
+        let mut pieces = board.occupied() & !pawns_and_kings & board.color_bb(color);
+        while let Some(sq) = pop_lsb(&mut pieces) {
             if board.is_attacked(sq, attacker) {
-                let base = match victim.kind {
+                let victim_kind = board.get(sq).expect("pièce présente").kind;
+                let base = match victim_kind {
                     PieceType::Knight | PieceType::Bishop => 8,
                     PieceType::Rook => 12,
                     PieceType::Queen => 20,
                     _ => 0,
                 };
-                let s = sign_of(attacker);
-                mg += s * base;
-                eg += s * (base / 2);
+                mg += EvalConfig::scale(s * base, cfg.threats_pct);
+                eg += EvalConfig::scale(s * (base / 2), cfg.threats_pct);
             }
         }
     }
     (mg, eg)
 }
 
-/// Raw evaluation in centipawns (positive = good for White).
-/// Tapered evaluation : melange milieu de jeu / finale selon la phase de la partie.
+/// Raw evaluation in centipawns (positive = good for White), avec la config par défaut.
 pub fn evaluate(board: &Board) -> f64 {
+    evaluate_with(board, &EvalConfig::new())
+}
+
+/// Raw evaluation in centipawns, avec tous les poidsréglables.
+/// Tapered evaluation : mélange milieu de jeu / finale selon la phase de la partie.
+pub fn evaluate_with(board: &Board, cfg: &EvalConfig) -> f64 {
     let mut mg = 0i32;
     let mut eg = 0i32;
-    let mut phase = 0i32;
     let mut pawn_files = [[0i32; 8]; 2];
-    let mut bishops = [0i32; 2];
-    let mut queens = [0i32; 2];
 
-    // Matériel + tables case-pièce + comptage pour les termes positionnels.
-    for sq in 0..64u8 {
-        if let Some(piece) = board.get(sq) {
-            let ci = color_index(piece.color);
-            let s = sign_of(piece.color);
-            phase += phase_value(piece.kind);
+    // Matériel + tables case-pièce depuis les accumulateurs incrémentaux du
+    // plateau : plus de boucle sur 64 cases pour reconstruire ces termes.
+    let (pst_mg, pst_eg) = board.pst_accumulator();
+    mg += EvalConfig::scale(pst_mg, cfg.pst_pct);
+    eg += EvalConfig::scale(pst_eg, cfg.pst_pct);
 
-            mg += s * (material_value(piece.kind, false) + pst_value(piece.kind, sq, piece.color, false));
-            eg += s * (material_value(piece.kind, true) + pst_value(piece.kind, sq, piece.color, true));
-
-            match piece.kind {
-                PieceType::Pawn => pawn_files[ci][board.col(sq) as usize] += 1,
-                PieceType::Bishop => bishops[ci] += 1,
-                PieceType::Queen => queens[ci] += 1,
-                _ => {}
+    let material_kinds = [
+        PieceType::Pawn,
+        PieceType::Knight,
+        PieceType::Bishop,
+        PieceType::Rook,
+        PieceType::Queen,
+    ];
+    for color in [Color::White, Color::Black] {
+        let ci = color_index(color);
+        let s = sign_of(color);
+        for &kind in &material_kinds {
+            let count = board.piece_count(color, kind);
+            if count != 0 {
+                mg += s * count * material_value(kind, false, cfg);
+                eg += s * count * material_value(kind, true, cfg);
             }
+        }
+
+        // Comptage des pions par colonne : 4 masques de colonne popcountés en
+        // SIMD, puis 4 autres. Équivalent à une boucle sur les pions.
+        let pawns = board.piece_bb(PieceType::Pawn) & board.color_bb(color);
+        let mut masks = [0u64; 4];
+        for file in 0..4 {
+            masks[file] = pawns & FILE_MASKS[file];
+        }
+        let counts = simd::popcount4(&masks);
+        for file in 0..4 {
+            pawn_files[ci][file] = counts[file] as i32;
+        }
+        for file in 4..8 {
+            masks[file - 4] = pawns & FILE_MASKS[file];
+        }
+        let counts = simd::popcount4(&masks);
+        for file in 4..8 {
+            pawn_files[ci][file] = counts[file - 4] as i32;
         }
     }
 
+    let bishops = [
+        board.piece_count(Color::White, PieceType::Bishop),
+        board.piece_count(Color::Black, PieceType::Bishop),
+    ];
+    let queens = [
+        board.piece_count(Color::White, PieceType::Queen),
+        board.piece_count(Color::Black, PieceType::Queen),
+    ];
+    let phase = board.eval_phase();
+
     // Structure de pions (isolés, doublés, passés).
-    let (pawn_mg, pawn_eg) = pawn_structure(board, &pawn_files);
+    let (pawn_mg, pawn_eg) = pawn_structure(board, &pawn_files, cfg);
     mg += pawn_mg;
     eg += pawn_eg;
 
     // Colonnes ouvertes / semi-ouvertes pour les tours.
-    let (rook_mg, rook_eg) = rook_file_bonus(board, &pawn_files);
+    let (rook_mg, rook_eg) = rook_file_bonus(board, &pawn_files, cfg);
     mg += rook_mg;
     eg += rook_eg;
 
     // Couple de fous, mobilité, sécurité du roi, menaces.
-    let (bishop_mg, bishop_eg) = bishop_pair_bonus(board, &bishops);
-    let (mob_mg, mob_eg) = mobility_bonus(board);
-    let (king_mg, king_eg) = king_safety(board, &queens);
-    let (threat_mg, threat_eg) = threat_bonus(board);
+    let (bishop_mg, bishop_eg) = bishop_pair_bonus(board, &bishops, cfg);
+    let (mob_mg, mob_eg) = mobility_bonus(board, cfg);
+    let (king_mg, king_eg) = king_safety(board, &queens, cfg);
+    let (threat_mg, threat_eg) = threat_bonus(board, cfg);
     mg += bishop_mg + mob_mg + king_mg + threat_mg;
     eg += bishop_eg + mob_eg + king_eg + threat_eg;
 
+    // Motifs tactiques (clouage, fourchette, batterie) : bonus positionnel
+    // qui récompense les configurations avantageuses.
+    if cfg.use_tactical_patterns {
+        let (pattern_mg, pattern_eg) = crate::tactical_patterns::evaluate_patterns(board);
+        let pattern_mg = EvalConfig::scale(pattern_mg, cfg.tactical_patterns_pct);
+        let pattern_eg = EvalConfig::scale(pattern_eg, cfg.tactical_patterns_pct);
+        mg += pattern_mg;
+        eg += pattern_eg;
+    }
+
+    // Évaluation positionnelle adaptative (optionnelle, désactivée par défaut) :
+    // ajustement borné, du point de vue des Blancs, selon les déséquilibres
+    // détectés (paire de fous, matériel, sécurité du roi).
+    if cfg.use_adaptive_eval {
+        let (white_w, black_w) = crate::adaptive_eval::compute_adaptive_weights(board);
+        let relative = (white_w.material_pct - black_w.material_pct)
+            + (white_w.bishop_mobility_pct - black_w.bishop_mobility_pct)
+            + (white_w.king_safety_pct - black_w.king_safety_pct);
+        let adaptive_adjust = (relative / 2).clamp(-40, 40);
+        mg += adaptive_adjust;
+        eg += adaptive_adjust;
+    }
+
+    if cfg.tempo_cp != 0 {
+        let tempo = if board.turn == Color::White {
+            cfg.tempo_cp
+        } else {
+            -cfg.tempo_cp
+        };
+        mg += tempo;
+        eg += tempo;
+    }
+
+    if !cfg.tapered {
+        return mg as f64;
+    }
     let phase = phase.min(PHASE_MAX);
     ((mg * phase + eg * (PHASE_MAX - phase)) / PHASE_MAX) as f64
 }
@@ -611,5 +537,199 @@ impl Engine {
 impl Default for Engine {
     fn default() -> Self {
         Engine::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::popcount;
+    use crate::{alg_to_square, PieceType};
+
+    fn parse_move(uci: &str) -> Move {
+        let from = alg_to_square(&uci[0..2]).unwrap();
+        let to = alg_to_square(&uci[2..4]).unwrap();
+        let promotion = match uci.as_bytes().get(4) {
+            Some(b'q') => Some(PieceType::Queen),
+            Some(b'r') => Some(PieceType::Rook),
+            Some(b'b') => Some(PieceType::Bishop),
+            Some(b'n') => Some(PieceType::Knight),
+            _ => None,
+        };
+        Move::new(from, to, promotion)
+    }
+
+    fn assert_eval_matches_rebuilt(board: &Board, cfg: &EvalConfig) {
+        let rebuilt = Board::from_fen(&board.to_fen()).expect("FEN exporté doit être valide");
+        let incremental = evaluate_with(board, cfg);
+        let rebuilt_eval = evaluate_with(&rebuilt, cfg);
+        assert!(
+            (incremental - rebuilt_eval).abs() < 1e-9,
+            "évaluation incrémentale {} != référence {} (FEN {})",
+            incremental,
+            rebuilt_eval,
+            board.to_fen()
+        );
+    }
+
+    #[test]
+    fn incremental_eval_matches_full_rebuild_after_moves_and_config_changes() {
+        let mut cfg = EvalConfig::new();
+        cfg.material_pct = 80;
+        cfg.pst_pct = 140;
+        cfg.mobility_pct = 60;
+        cfg.tapered = true;
+
+        let mut board = Board::new();
+        assert_eval_matches_rebuilt(&board, &cfg);
+        for uci in [
+            "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "e1g1", "d7d6", "b5c6",
+        ] {
+            let mv = parse_move(uci);
+            assert!(
+                legal_moves(&board).contains(&mv),
+                "coup de test illégal: {}",
+                uci
+            );
+            board.make_move(&mv);
+            assert_eval_matches_rebuilt(&board, &cfg);
+        }
+
+        // Une configuration sans tapered doit rester cohérente elle aussi.
+        cfg.tapered = false;
+        assert_eval_matches_rebuilt(&board, &cfg);
+    }
+
+    // Références scalaires (avant le batching SIMD) : elles garantissent que le
+    // regroupement par 4 et les masques de colonnes ne changent pas l'évaluation.
+    fn reference_pawn_structure(
+        board: &Board,
+        pawn_files: &[[i32; 8]; 2],
+        cfg: &EvalConfig,
+    ) -> (i32, i32) {
+        let mut mg = 0;
+        let mut eg = 0;
+        for color in [Color::White, Color::Black] {
+            let ci = color_index(color);
+            let enemy = color.opposite();
+            let s = sign_of(color);
+            let mut color_mg = 0;
+            let mut color_eg = 0;
+            let mut pawns = board.piece_bb(PieceType::Pawn) & board.color_bb(color);
+            let enemy_pawns_bb = board.piece_bb(PieceType::Pawn) & board.color_bb(enemy);
+            while let Some(sq) = pop_lsb(&mut pawns) {
+                let file = board.col(sq) as usize;
+                let row = board.row(sq);
+                if pawn_files[ci][file] > 1 {
+                    color_mg -= EvalConfig::scale(10, cfg.doubled_pawn_pct);
+                    color_eg -= EvalConfig::scale(15, cfg.doubled_pawn_pct);
+                }
+                let neighbors = (file > 0 && pawn_files[ci][file - 1] > 0)
+                    || (file < 7 && pawn_files[ci][file + 1] > 0);
+                if !neighbors {
+                    color_mg -= EvalConfig::scale(12, cfg.isolated_pawn_pct);
+                    color_eg -= EvalConfig::scale(18, cfg.isolated_pawn_pct);
+                }
+                let mut passed = true;
+                let mut enemy_pawns = enemy_pawns_bb;
+                while let Some(other) = pop_lsb(&mut enemy_pawns) {
+                    let other_file = board.col(other) as i32;
+                    let other_row = board.row(other);
+                    if (other_file - file as i32).abs() <= 1
+                        && ((color == Color::White && other_row > row)
+                            || (color == Color::Black && other_row < row))
+                    {
+                        passed = false;
+                        break;
+                    }
+                }
+                if passed {
+                    let relative = if color == Color::White {
+                        row as usize
+                    } else {
+                        7 - row as usize
+                    };
+                    color_mg += EvalConfig::scale(BISHOP_MG[relative], cfg.passed_pawn_pct);
+                    color_eg += EvalConfig::scale(BISHOP_EG[relative], cfg.passed_pawn_pct);
+                }
+            }
+            mg += EvalConfig::scale(s * color_mg, cfg.pawn_structure_pct);
+            eg += EvalConfig::scale(s * color_eg, cfg.pawn_structure_pct);
+        }
+        (mg, eg)
+    }
+
+    fn reference_mobility(board: &Board, cfg: &EvalConfig) -> (i32, i32) {
+        let mut mg = 0;
+        let mut eg = 0;
+        let occupied = board.occupied();
+        let kinds = [
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Queen,
+        ];
+        for color in [Color::White, Color::Black] {
+            let own = board.color_bb(color);
+            let s = sign_of(color);
+            for &kind in &kinds {
+                let mut pieces = board.piece_bb(kind) & own;
+                while let Some(sq) = pop_lsb(&mut pieces) {
+                    let targets = match kind {
+                        PieceType::Knight => KNIGHT_ATTACKS[sq as usize],
+                        PieceType::Bishop => bishop_attacks(sq, occupied),
+                        PieceType::Rook => rook_attacks(sq, occupied),
+                        PieceType::Queen => queen_attacks(sq, occupied),
+                        _ => 0,
+                    };
+                    let mobility = popcount(targets & !own) as i32;
+                    let (bonus_mg, bonus_eg) = match kind {
+                        PieceType::Knight | PieceType::Bishop => (mobility * 4, mobility * 5),
+                        PieceType::Rook => (mobility * 2, mobility * 3),
+                        PieceType::Queen => (mobility, mobility * 2),
+                        _ => (0, 0),
+                    };
+                    mg += EvalConfig::scale(s * bonus_mg, cfg.mobility_pct);
+                    eg += EvalConfig::scale(s * bonus_eg, cfg.mobility_pct);
+                }
+            }
+        }
+        (mg, eg)
+    }
+
+    #[test]
+    fn batched_eval_matches_scalar_reference() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        ];
+        let mut cfg = EvalConfig::new();
+        cfg.pawn_structure_pct = 130;
+        cfg.passed_pawn_pct = 80;
+        cfg.mobility_pct = 70;
+        for fen in fens {
+            let board = Board::from_fen(fen).expect("FEN valide");
+            let mut files = [[0i32; 8]; 2];
+            for color in [Color::White, Color::Black] {
+                let mut pawns = board.piece_bb(PieceType::Pawn) & board.color_bb(color);
+                while let Some(sq) = pop_lsb(&mut pawns) {
+                    files[color_index(color)][board.col(sq) as usize] += 1;
+                }
+            }
+            assert_eq!(
+                pawn_structure(&board, &files, &cfg),
+                reference_pawn_structure(&board, &files, &cfg),
+                "structure de pions: {}",
+                fen
+            );
+            assert_eq!(
+                mobility_bonus(&board, &cfg),
+                reference_mobility(&board, &cfg),
+                "mobilité: {}",
+                fen
+            );
+        }
     }
 }

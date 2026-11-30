@@ -1,5 +1,8 @@
+use opensnake::{legal_moves, square_to_alg, Board};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 struct Engine {
     child: Child,
@@ -64,6 +67,9 @@ fn cutechess_handshake_and_timed_go() {
     assert!(handshake.iter().any(|l| l == "id name OpenSnake"));
     assert!(handshake.iter().any(|l| l.starts_with("option name UCI_Elo")));
     assert!(handshake.iter().any(|l| l.starts_with("option name Hash")));
+    assert!(handshake.iter().any(|l| l.starts_with("option name Threads")));
+    assert!(handshake.iter().any(|l| l.starts_with("option name UseBook")));
+    assert!(handshake.iter().any(|l| l.starts_with("option name BookMaxPly")));
 
     engine.send("isready");
     let ready = engine.read_until("readyok");
@@ -106,6 +112,28 @@ fn cutechess_stop_is_handled_while_searching() {
     assert!(output.last().expect("bestmove").starts_with("bestmove "));
 }
 
+/// Le livre intégré est optionnel : une fois activé, il joue un coup connu
+/// sans recherche, tout en respectant le délai configuré.
+#[test]
+fn optional_book_plays_known_opening_move() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    engine.read_until("uciok");
+
+    engine.send("setoption name UseBook value true");
+    engine.send("setoption name MoveDelay value 20");
+    engine.send("setoption name MoveDelayJitter value 0");
+    engine.send("position startpos moves e2e4 e7e5");
+    engine.send("go wtime 5000 btime 5000");
+    let output = engine.read_until("bestmove");
+    assert_eq!(
+        output.last().map(String::as_str),
+        Some("bestmove g1f3"),
+        "le livre doit jouer le coup connu, obtenu {:?}",
+        output
+    );
+}
+
 /// À bas ELO le moteur ne doit pas répondre instantanément, et MoveDelay doit
 /// pouvoir remplacer la valeur dérivée de l'ELO.
 #[test]
@@ -137,4 +165,46 @@ fn think_delay_follows_elo_and_can_be_configured() {
         "MoveDelay 2500 doit attendre au moins ~2 s, obtenu {} ms",
         configured_ms
     );
+}
+
+fn uci_move_string(m: opensnake::Move) -> String {
+    let promo = match m.promotion {
+        Some(opensnake::PieceType::Queen) => "q",
+        Some(opensnake::PieceType::Rook) => "r",
+        Some(opensnake::PieceType::Bishop) => "b",
+        Some(opensnake::PieceType::Knight) => "n",
+        _ => "",
+    };
+    format!("{}{}{}", square_to_alg(m.from), square_to_alg(m.to), promo)
+}
+
+#[test]
+fn multithreaded_go_and_stop_stay_legal() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    let _ = engine.read_until("uciok");
+    engine.send("setoption name UCI_LimitStrength value false");
+    engine.send("setoption name Threads value 4");
+    engine.send("position startpos");
+
+    engine.send("go depth 5");
+    let output = engine.read_until("bestmove");
+    let best = output.last().expect("bestmove");
+    let played = best.split_whitespace().nth(1).unwrap_or("0000");
+    assert_ne!(played, "0000");
+    let legal: Vec<String> = legal_moves(&Board::new())
+        .into_iter()
+        .map(uci_move_string)
+        .collect();
+    assert!(legal.contains(&played.to_string()), "coup illégal: {}", played);
+
+    // `stop` doit interrompre les 4 threads rapidement.
+    engine.send("go infinite");
+    thread::sleep(Duration::from_millis(200));
+    engine.send("stop");
+    let output = engine.read_until("bestmove");
+    assert!(output.iter().any(|l| l.starts_with("info depth ")));
+    let best = output.last().expect("bestmove");
+    let played = best.split_whitespace().nth(1).unwrap_or("0000");
+    assert!(legal.contains(&played.to_string()), "coup illégal: {}", played);
 }

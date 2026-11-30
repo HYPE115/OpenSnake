@@ -1,38 +1,54 @@
+use crate::bits::{
+    bishop_attacks, pawn_attacks_from, pop_lsb, queen_attacks, rook_attacks, square_bit,
+    KING_ATTACKS, KNIGHT_ATTACKS,
+};
 use crate::board::{Board, Color, Move, PieceType};
 
-const ROOK_DIRS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-const BISHOP_DIRS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
-const QUEEN_DIRS: [(i8, i8); 8] = [
-    (1, 0),
-    (0, 1),
-    (-1, 0),
-    (0, -1),
-    (1, 1),
-    (1, -1),
-    (-1, 1),
-    (-1, -1),
+const START_WHITE: u64 = 0x0000_0000_0000_FF00;
+const START_BLACK: u64 = 0x00FF_0000_0000_0000;
+const PROMOTIONS: [PieceType; 4] = [
+    PieceType::Queen,
+    PieceType::Rook,
+    PieceType::Bishop,
+    PieceType::Knight,
 ];
 
+/// Coups pseudo-légaux, générés à partir des bitboards du plateau.
 pub fn pseudo_legal_moves(board: &Board) -> Vec<Move> {
-    let mut moves = Vec::new();
     let color = board.turn;
+    let own = board.color_bb(color);
+    let occupied = board.occupied();
+    let mut moves = Vec::with_capacity(64);
 
-    for sq in 0..64u8 {
-        let Some(piece) = board.get(sq) else {
-            continue;
-        };
-        if piece.color != color {
-            continue;
-        }
+    let mut pawns = board.piece_bb(PieceType::Pawn) & own;
+    while let Some(from) = pop_lsb(&mut pawns) {
+        pawn_moves(board, from, color, &mut moves);
+    }
 
-        match piece.kind {
-            PieceType::Pawn => pawn_moves(board, sq, color, &mut moves),
-            PieceType::Knight => add_moves_for(board, sq, color, &mut moves, &crate::board::KNIGHT_OFFSETS, false),
-            PieceType::Bishop => add_slider_moves(board, sq, color, &mut moves, &BISHOP_DIRS),
-            PieceType::Rook => add_slider_moves(board, sq, color, &mut moves, &ROOK_DIRS),
-            PieceType::Queen => add_slider_moves(board, sq, color, &mut moves, &QUEEN_DIRS),
-            PieceType::King => add_moves_for(board, sq, color, &mut moves, &crate::board::KING_OFFSETS, true),
-        }
+    let mut knights = board.piece_bb(PieceType::Knight) & own;
+    while let Some(from) = pop_lsb(&mut knights) {
+        add_piece_moves(board, from, color, KNIGHT_ATTACKS[from as usize], &mut moves);
+    }
+
+    let mut bishops = board.piece_bb(PieceType::Bishop) & own;
+    while let Some(from) = pop_lsb(&mut bishops) {
+        add_piece_moves(board, from, color, bishop_attacks(from, occupied), &mut moves);
+    }
+
+    let mut rooks = board.piece_bb(PieceType::Rook) & own;
+    while let Some(from) = pop_lsb(&mut rooks) {
+        add_piece_moves(board, from, color, rook_attacks(from, occupied), &mut moves);
+    }
+
+    let mut queens = board.piece_bb(PieceType::Queen) & own;
+    while let Some(from) = pop_lsb(&mut queens) {
+        add_piece_moves(board, from, color, queen_attacks(from, occupied), &mut moves);
+    }
+
+    let mut kings = board.piece_bb(PieceType::King) & own;
+    while let Some(from) = pop_lsb(&mut kings) {
+        add_piece_moves(board, from, color, KING_ATTACKS[from as usize], &mut moves);
+        add_castling_moves(board, from, color, &mut moves);
     }
 
     moves
@@ -41,9 +57,10 @@ pub fn pseudo_legal_moves(board: &Board) -> Vec<Move> {
 pub fn legal_moves(board: &Board) -> Vec<Move> {
     let color = board.turn;
     let enemy = color.opposite();
-    let mut legal = Vec::new();
+    let pseudo = pseudo_legal_moves(board);
+    let mut legal = Vec::with_capacity(pseudo.len());
 
-    for m in pseudo_legal_moves(board) {
+    for m in pseudo {
         let mut next = *board;
         next.make_move(&m);
         if !next.is_attacked(next.king_square(color), enemy) {
@@ -54,35 +71,10 @@ pub fn legal_moves(board: &Board) -> Vec<Move> {
     legal
 }
 
-fn add_moves_for(
-    board: &Board,
-    sq: u8,
-    color: Color,
-    moves: &mut Vec<Move>,
-    offsets: &[(i8, i8)],
-    include_castling: bool,
-) {
-    let r = board.row(sq) as i8;
-    let f = board.col(sq) as i8;
-
-    for (dr, df) in offsets {
-        let nr = r + dr;
-        let nf = f + df;
-        if nr < 0 || nr > 7 || nf < 0 || nf > 7 {
-            continue;
-        }
-        let to = board.square_index(nr as u8, nf as u8);
-        if let Some(p) = board.get(to) {
-            if p.color != color {
-                moves.push(Move::new(sq, to, None));
-            }
-        } else {
-            moves.push(Move::new(sq, to, None));
-        }
-    }
-
-    if include_castling {
-        add_castling_moves(board, sq, color, moves);
+fn add_piece_moves(board: &Board, from: u8, color: Color, targets: u64, moves: &mut Vec<Move>) {
+    let mut bits = targets & !board.color_bb(color);
+    while let Some(to) = pop_lsb(&mut bits) {
+        moves.push(Move::new(from, to, None));
     }
 }
 
@@ -92,11 +84,7 @@ fn add_castling_moves(board: &Board, sq: u8, color: Color, moves: &mut Vec<Move>
     if board.row(sq) != expected_row || board.col(sq) != 4 {
         return;
     }
-    if !board
-        .get(sq)
-        .map(|p| p.kind == PieceType::King && p.color == color)
-        .unwrap_or(false)
-    {
+    if board.piece_bb(PieceType::King) & board.color_bb(color) & square_bit(sq) == 0 {
         return;
     }
     if board.is_attacked(sq, enemy) {
@@ -139,85 +127,47 @@ fn add_castling_moves(board: &Board, sq: u8, color: Color, moves: &mut Vec<Move>
     }
 }
 
-fn add_slider_moves(
-    board: &Board,
-    sq: u8,
-    color: Color,
-    moves: &mut Vec<Move>,
-    dirs: &[(i8, i8)],
-) {
-    let r = board.row(sq) as i8;
-    let f = board.col(sq) as i8;
-
-    for (dr, df) in dirs {
-        let mut nr = r + dr;
-        let mut nf = f + df;
-        while nr >= 0 && nr <= 7 && nf >= 0 && nf <= 7 {
-            let to = board.square_index(nr as u8, nf as u8);
-            if let Some(p) = board.get(to) {
-                if p.color != color {
-                    moves.push(Move::new(sq, to, None));
-                }
-                break;
-            }
-            moves.push(Move::new(sq, to, None));
-            nr += dr;
-            nf += df;
-        }
-    }
-}
-
 fn pawn_moves(board: &Board, sq: u8, color: Color, moves: &mut Vec<Move>) {
-    let dir: i8 = if color == Color::White { 1 } else { -1 };
-    let start_row: i8 = if color == Color::White { 1 } else { 6 };
+    let from = square_bit(sq);
+    let occupied = board.occupied();
+    let enemy = board.color_bb(color.opposite());
+    let ep = board.en_passant.map(square_bit).unwrap_or(0);
     let promo_row: u8 = if color == Color::White { 7 } else { 0 };
 
-    let r = board.row(sq) as i8;
-    let f = board.col(sq) as i8;
+    let one = if color == Color::White {
+        from << 8
+    } else {
+        from >> 8
+    };
+    if one & occupied == 0 {
+        let to = one.trailing_zeros() as u8;
+        add_pawn_move(board, sq, to, promo_row, moves);
 
-    let one_r = r + dir;
-    if one_r >= 0 && one_r <= 7
-        && board.get(board.square_index(one_r as u8, f as u8)).is_none()
-    {
-        add_pawn_move(board, sq, board.square_index(one_r as u8, f as u8), promo_row, moves);
-
-        let two_r = r + dir * 2;
-        if r == start_row
-            && board.get(board.square_index(two_r as u8, f as u8)).is_none()
-        {
-            moves.push(Move::new(sq, board.square_index(two_r as u8, f as u8), None));
+        let start = if color == Color::White {
+            START_WHITE
+        } else {
+            START_BLACK
+        };
+        let two = if color == Color::White {
+            from << 16
+        } else {
+            from >> 16
+        };
+        if from & start != 0 && two & occupied == 0 {
+            moves.push(Move::new(sq, two.trailing_zeros() as u8, None));
         }
     }
 
-    for df in [-1i8, 1] {
-        let nr = r + dir;
-        let nf = f + df;
-        if nr < 0 || nr > 7 || nf < 0 || nf > 7 {
-            continue;
-        }
-        let to = board.square_index(nr as u8, nf as u8);
-        let is_capture = board.get(to).map(|p| p.color != color).unwrap_or(false)
-            || board.en_passant == Some(to);
-        if is_capture {
-            add_pawn_move(board, sq, to, promo_row, moves);
-        }
+    let captures = pawn_attacks_from(sq, color) & (enemy | ep);
+    let mut bits = captures;
+    while let Some(to) = pop_lsb(&mut bits) {
+        add_pawn_move(board, sq, to, promo_row, moves);
     }
 }
 
-fn add_pawn_move(
-    board: &Board,
-    sq: u8,
-    to: u8,
-    promo_row: u8,
-    moves: &mut Vec<Move>,
-) {
+fn add_pawn_move(board: &Board, sq: u8, to: u8, promo_row: u8, moves: &mut Vec<Move>) {
     if board.row(to) == promo_row {
-        for promotion in [
-            PieceType::Queen,
-            PieceType::Rook,
-            PieceType::Bishop,
-            PieceType::Knight,
-        ] {
+        for promotion in PROMOTIONS {
             moves.push(Move::new(sq, to, Some(promotion)));
         }
     } else {
@@ -233,71 +183,18 @@ fn piece_move_value(kind: PieceType) -> i32 {
         PieceType::Bishop => 330,
         PieceType::Rook => 500,
         PieceType::Queen => 900,
-        PieceType::King => 20000,
+        PieceType::King => 20_000,
     }
-}
-
-/// Vrai si une pièce sur `from` attaque `target` (les cases entre les deux sont vides).
-fn piece_attacks_square(board: &Board, from: u8, target: u8) -> bool {
-    let Some(piece) = board.get(from) else {
-        return false;
-    };
-    let dr = board.row(target) as i8 - board.row(from) as i8;
-    let df = board.col(target) as i8 - board.col(from) as i8;
-    if dr == 0 && df == 0 {
-        return false;
-    }
-
-    match piece.kind {
-        PieceType::Pawn => {
-            let dir = if piece.color == Color::White { 1 } else { -1 };
-            dr == dir && df.abs() == 1
-        }
-        PieceType::Knight => matches!(
-            (dr, df),
-            (1, 2) | (2, 1) | (-1, 2) | (-2, 1) | (1, -2) | (2, -1) | (-1, -2) | (-2, -1)
-        ),
-        PieceType::King => dr.abs() <= 1 && df.abs() <= 1,
-        PieceType::Bishop => dr.abs() == df.abs() && path_clear(board, from, target, dr, df),
-        PieceType::Rook => (dr == 0 || df == 0) && path_clear(board, from, target, dr, df),
-        PieceType::Queen => {
-            (dr.abs() == df.abs() || dr == 0 || df == 0)
-                && path_clear(board, from, target, dr, df)
-        }
-    }
-}
-
-fn path_clear(board: &Board, from: u8, target: u8, dr: i8, df: i8) -> bool {
-    let step_r = dr.signum();
-    let step_f = df.signum();
-    let mut r = board.row(from) as i8 + step_r;
-    let mut f = board.col(from) as i8 + step_f;
-    let target_r = board.row(target) as i8;
-    let target_f = board.col(target) as i8;
-
-    while r != target_r || f != target_f {
-        if r < 0 || r > 7 || f < 0 || f > 7 {
-            return false;
-        }
-        if board.get(board.square_index(r as u8, f as u8)).is_some() {
-            return false;
-        }
-        r += step_r;
-        f += step_f;
-    }
-    true
 }
 
 fn least_valuable_attacker(board: &Board, target: u8, by: Color) -> Option<u8> {
     let mut best: Option<(i32, u8)> = None;
-    for sq in 0..64u8 {
-        if let Some(piece) = board.get(sq) {
-            if piece.color == by && piece_attacks_square(board, sq, target) {
-                let value = piece_move_value(piece.kind);
-                if best.map(|(best_value, _)| value < best_value).unwrap_or(true) {
-                    best = Some((value, sq));
-                }
-            }
+    let mut attackers = board.attackers_to(target, by);
+    while let Some(sq) = pop_lsb(&mut attackers) {
+        let kind = board.get(sq).expect("attaquant présent").kind;
+        let value = piece_move_value(kind);
+        if best.map(|(best_value, _)| value < best_value).unwrap_or(true) {
+            best = Some((value, sq));
         }
     }
     best.map(|(_, sq)| sq)
@@ -357,30 +254,26 @@ pub fn see(board: &Board, m: &Move) -> i32 {
 }
 
 /// Score d'ordonnancement d'un coup (plus élevé = plus prioritaire).
-/// MVV-LVA + SEE : on veut capturer la victime la plus précieuse avec l'agresseur
-/// le moins précieux, et éviter les captures qui perdent matériel.
 fn move_order_score(board: &Board, m: &Move) -> i32 {
     let victim = board.get(m.to).map(|p| piece_move_value(p.kind)).unwrap_or(0);
     let attacker = board.get(m.from).map(|p| piece_move_value(p.kind)).unwrap_or(0);
 
-    // Captures : score élevé selon MVV-LVA.
     if victim > 0 {
         1_000_000 + victim * 10 - attacker + see(board, m)
     } else {
-        // Coups silencieux : score faible, triés par position (from/to) pour stabilité.
         (m.from as i32) * 100 + (m.to as i32)
     }
 }
 
 /// Retourne les coups légaux triés par ordre de priorité (bons coups d'abord).
-/// Cela permet à l'alpha-beta d'élaguer beaucoup plus efficacement.
 pub fn ordered_moves(board: &Board) -> Vec<Move> {
     let mut scored: Vec<(i32, Move)> = legal_moves(board)
         .into_iter()
         .map(|m| (move_order_score(board, &m), m))
         .collect();
     scored.sort_by(|(sa, ma), (sb, mb)| {
-        sb.cmp(sa).then_with(|| ma.from.cmp(&mb.from).then(ma.to.cmp(&mb.to)))
+        sb.cmp(sa)
+            .then_with(|| ma.from.cmp(&mb.from).then(ma.to.cmp(&mb.to)))
     });
     scored.into_iter().map(|(_, m)| m).collect()
 }

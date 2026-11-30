@@ -1,3 +1,8 @@
+use crate::bits::{
+    bishop_attacks, pawn_attacks_from, rook_attacks, square_bit, KING_ATTACKS, KNIGHT_ATTACKS,
+};
+use crate::tables::{phase_value, piece_index, pst_raw};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Color {
     White,
@@ -27,6 +32,32 @@ pub enum PieceType {
 pub struct Piece {
     pub color: Color,
     pub kind: PieceType,
+}
+
+#[inline]
+pub(crate) fn color_index(color: Color) -> usize {
+    if color == Color::White { 0 } else { 1 }
+}
+
+#[inline]
+fn table_square(sq: u8, color: Color) -> usize {
+    if color == Color::White {
+        sq as usize
+    } else {
+        (sq as usize) ^ 56
+    }
+}
+
+/// Contribution brute (avant pourcentage) des tables case-pièce.
+#[inline]
+fn pst_contribution(piece: Piece, sq: u8) -> (i32, i32) {
+    let idx = piece_index(piece.kind);
+    let tsq = table_square(sq, piece.color);
+    let sign = if piece.color == Color::White { 1 } else { -1 };
+    (
+        sign * pst_raw(idx, tsq, false),
+        sign * pst_raw(idx, tsq, true),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,40 +132,15 @@ pub struct Board {
     pub turn: Color,
     pub castling: CastlingRights,
     pub en_passant: Option<u8>,
+    // Bitboards maintenus incrémentalement par `set()`.
+    bb_piece: [u64; 6],
+    bb_color: [u64; 2],
+    // Accumulateurs d'évaluation incrémentale (matériel/PST/phase).
+    eval_pst_mg: i32,
+    eval_pst_eg: i32,
+    eval_phase: i32,
+    eval_counts: [[i32; 6]; 2],
 }
-
-pub(crate) const KNIGHT_OFFSETS: [(i8, i8); 8] = [
-    (-2, -1),
-    (-2, 1),
-    (-1, -2),
-    (-1, 2),
-    (1, -2),
-    (1, 2),
-    (2, -1),
-    (2, 1),
-];
-
-pub(crate) const KING_OFFSETS: [(i8, i8); 8] = [
-    (-1, -1),
-    (-1, 0),
-    (-1, 1),
-    (0, -1),
-    (0, 1),
-    (1, -1),
-    (1, 0),
-    (1, 1),
-];
-
-pub(crate) const ALL_DIRS: [(i8, i8); 8] = [
-    (1, 0),
-    (0, 1),
-    (-1, 0),
-    (0, -1),
-    (1, 1),
-    (1, -1),
-    (-1, 1),
-    (-1, -1),
-];
 
 impl Board {
     pub fn new() -> Self {
@@ -147,6 +153,12 @@ impl Board {
             turn: Color::White,
             castling: CastlingRights::default(),
             en_passant: None,
+            bb_piece: [0; 6],
+            bb_color: [0; 2],
+            eval_pst_mg: 0,
+            eval_pst_eg: 0,
+            eval_phase: 0,
+            eval_counts: [[0; 6]; 2],
         };
         board.castling = CastlingRights {
             white_kingside: true,
@@ -245,6 +257,12 @@ impl Board {
             turn: Color::White,
             castling: CastlingRights::default(),
             en_passant: None,
+            bb_piece: [0; 6],
+            bb_color: [0; 2],
+            eval_pst_mg: 0,
+            eval_pst_eg: 0,
+            eval_phase: 0,
+            eval_counts: [[0; 6]; 2],
         }
     }
 
@@ -252,8 +270,71 @@ impl Board {
         self.squares[sq as usize].clone()
     }
 
+    /// Unique point de mutation du plateau : maintient bitboards et les
+    /// accumulateurs classiques (matériel, phase, PST). Le NNUE est calculé à
+    /// la demande depuis les bitboards, donc il n'alourdit pas `make_move()`.
     pub fn set(&mut self, sq: u8, piece: Option<Piece>) {
+        let old = self.squares[sq as usize];
+        if old == piece {
+            return;
+        }
+        let bit = square_bit(sq);
+
+        if let Some(old_piece) = old {
+            let ci = color_index(old_piece.color);
+            let pi = piece_index(old_piece.kind);
+            self.bb_color[ci] &= !bit;
+            self.bb_piece[pi] &= !bit;
+            self.eval_counts[ci][pi] -= 1;
+            self.eval_phase -= phase_value(old_piece.kind);
+            let (mg, eg) = pst_contribution(old_piece, sq);
+            self.eval_pst_mg -= mg;
+            self.eval_pst_eg -= eg;
+        }
+
         self.squares[sq as usize] = piece;
+
+        if let Some(new_piece) = piece {
+            let ci = color_index(new_piece.color);
+            let pi = piece_index(new_piece.kind);
+            self.bb_color[ci] |= bit;
+            self.bb_piece[pi] |= bit;
+            self.eval_counts[ci][pi] += 1;
+            self.eval_phase += phase_value(new_piece.kind);
+            let (mg, eg) = pst_contribution(new_piece, sq);
+            self.eval_pst_mg += mg;
+            self.eval_pst_eg += eg;
+        }
+    }
+
+    #[inline]
+    pub fn occupied(&self) -> u64 {
+        self.bb_color[0] | self.bb_color[1]
+    }
+
+    #[inline]
+    pub fn color_bb(&self, color: Color) -> u64 {
+        self.bb_color[color_index(color)]
+    }
+
+    #[inline]
+    pub fn piece_bb(&self, kind: PieceType) -> u64 {
+        self.bb_piece[piece_index(kind)]
+    }
+
+    #[inline]
+    pub fn piece_count(&self, color: Color, kind: PieceType) -> i32 {
+        self.eval_counts[color_index(color)][piece_index(kind)]
+    }
+
+    #[inline]
+    pub fn eval_phase(&self) -> i32 {
+        self.eval_phase
+    }
+
+    #[inline]
+    pub fn pst_accumulator(&self) -> (i32, i32) {
+        (self.eval_pst_mg, self.eval_pst_eg)
     }
 
     pub fn row(&self, sq: u8) -> u8 {
@@ -277,88 +358,36 @@ impl Board {
     }
 
     pub fn king_square(&self, color: Color) -> u8 {
-        for sq in 0..64u8 {
-            if let Some(p) = self.get(sq) {
-                if p.color == color && p.kind == PieceType::King {
-                    return sq;
-                }
-            }
+        let bits = self.piece_bb(PieceType::King) & self.color_bb(color);
+        if bits == 0 {
+            0
+        } else {
+            bits.trailing_zeros() as u8
         }
-        0
+    }
+
+    /// Bitboard des pièces de `by` qui attaquent `square`.
+    pub fn attackers_to(&self, square: u8, by: Color) -> u64 {
+        let own = self.color_bb(by);
+        let occupied = self.occupied();
+        let mut attackers = 0u64;
+
+        // Une pièce de `by` attaque `square` si elle est sur une case qu'une
+        // pièce de la couleur opposée placée en `square` attaquerait.
+        let pawn_sources = pawn_attacks_from(square, by.opposite());
+        attackers |= pawn_sources & self.piece_bb(PieceType::Pawn) & own;
+        attackers |= KNIGHT_ATTACKS[square as usize] & self.piece_bb(PieceType::Knight) & own;
+        attackers |= KING_ATTACKS[square as usize] & self.piece_bb(PieceType::King) & own;
+
+        let rook_like = self.piece_bb(PieceType::Rook) | self.piece_bb(PieceType::Queen);
+        let bishop_like = self.piece_bb(PieceType::Bishop) | self.piece_bb(PieceType::Queen);
+        attackers |= rook_attacks(square, occupied) & rook_like & own;
+        attackers |= bishop_attacks(square, occupied) & bishop_like & own;
+        attackers
     }
 
     pub fn is_attacked(&self, square: u8, by: Color) -> bool {
-        let r = self.row(square) as i8;
-        let f = self.col(square) as i8;
-
-        // Pawn attacks: a `by` pawn attacks from one row behind `square`.
-        let pawn_row = if by == Color::White { r - 1 } else { r + 1 };
-        if pawn_row >= 0 && pawn_row <= 7 {
-            let pr = pawn_row as u8;
-            for df in [-1i8, 1] {
-                let nf = f + df;
-                if nf >= 0 && nf <= 7 {
-                    if let Some(p) = self.squares[(pr * 8 + nf as u8) as usize] {
-                        if p.color == by && p.kind == PieceType::Pawn {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Knight attacks.
-        for (dr, df) in KNIGHT_OFFSETS {
-            let nr = r + dr;
-            let nf = f + df;
-            if nr < 0 || nr > 7 || nf < 0 || nf > 7 {
-                continue;
-            }
-            if let Some(p) = self.squares[(nr as u8 * 8 + nf as u8) as usize] {
-                if p.color == by && p.kind == PieceType::Knight {
-                    return true;
-                }
-            }
-        }
-
-        // King attacks.
-        for (dr, df) in KING_OFFSETS {
-            let nr = r + dr;
-            let nf = f + df;
-            if nr < 0 || nr > 7 || nf < 0 || nf > 7 {
-                continue;
-            }
-            if let Some(p) = self.squares[(nr as u8 * 8 + nf as u8) as usize] {
-                if p.color == by && p.kind == PieceType::King {
-                    return true;
-                }
-            }
-        }
-
-        // Sliding attacks (rook / bishop / queen).
-        for (dr, df) in ALL_DIRS {
-            let mut nr = r + dr;
-            let mut nf = f + df;
-            while nr >= 0 && nr <= 7 && nf >= 0 && nf <= 7 {
-                let idx = (nr as u8 * 8 + nf as u8) as usize;
-                if let Some(p) = self.squares[idx] {
-                    let orthogonal = dr == 0 || df == 0;
-                    let is_attack = if orthogonal {
-                        matches!(p.kind, PieceType::Rook | PieceType::Queen)
-                    } else {
-                        matches!(p.kind, PieceType::Bishop | PieceType::Queen)
-                    };
-                    if is_attack && p.color == by {
-                        return true;
-                    }
-                    break;
-                }
-                nr += dr;
-                nf += df;
-            }
-        }
-
-        false
+        self.attackers_to(square, by) != 0
     }
 
     pub fn is_in_check(&self, color: Color) -> bool {
@@ -375,34 +404,36 @@ impl Board {
 
         if is_en_passant {
             let captured = self.square_index(self.row(m.from), self.col(m.to));
-            self.squares[captured as usize] = None;
+            self.set(captured, None);
         }
 
-        self.squares[m.to as usize] = self.squares[m.from as usize];
-        self.squares[m.from as usize] = None;
+        // `set()` est le seul point d'écriture : il met à jour bitboards et
+        // accumulateurs d'évaluation, y compris la pièce capturée sur `to`.
+        self.set(m.from, None);
+        self.set(m.to, Some(moving));
 
         if moving.kind == PieceType::Pawn && (self.row(m.to) == 7 || self.row(m.to) == 0) {
             if let Some(promotion) = m.promotion {
-                self.squares[m.to as usize] = Some(Piece {
-                    color: mover,
-                    kind: promotion,
-                });
+                self.set(
+                    m.to,
+                    Some(Piece {
+                        color: mover,
+                        kind: promotion,
+                    }),
+                );
             }
         }
 
         if moving.kind == PieceType::King && m.to.abs_diff(m.from) == 2 {
             let row = self.row(m.from);
-            if m.to % 8 == (m.from % 8) + 2 {
-                let rook_to = self.square_index(row, 5);
-                let rook_from = self.square_index(row, 7);
-                self.squares[rook_to as usize] = self.squares[rook_from as usize];
-                self.squares[rook_from as usize] = None;
+            let (rook_from, rook_to) = if m.to % 8 == (m.from % 8) + 2 {
+                (self.square_index(row, 7), self.square_index(row, 5))
             } else {
-                let rook_to = self.square_index(row, 3);
-                let rook_from = self.square_index(row, 0);
-                self.squares[rook_to as usize] = self.squares[rook_from as usize];
-                self.squares[rook_from as usize] = None;
-            }
+                (self.square_index(row, 0), self.square_index(row, 3))
+            };
+            let rook = self.get(rook_from);
+            self.set(rook_to, rook);
+            self.set(rook_from, None);
         }
 
         // On ne touche aux droits de roque que si le roi ou une tour d'origine
@@ -639,5 +670,99 @@ impl std::fmt::Display for Board {
             writeln!(f, "{}", line.trim_end())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::move_gen::legal_moves;
+
+    fn assert_caches(board: &Board) {
+        let mut pieces = [0u64; 6];
+        let mut colors = [0u64; 2];
+        let mut counts = [[0i32; 6]; 2];
+        let mut phase = 0;
+        let mut mg = 0;
+        let mut eg = 0;
+
+        for sq in 0..64u8 {
+            if let Some(piece) = board.get(sq) {
+                let bit = square_bit(sq);
+                let ci = color_index(piece.color);
+                let pi = piece_index(piece.kind);
+                pieces[pi] |= bit;
+                colors[ci] |= bit;
+                counts[ci][pi] += 1;
+                phase += phase_value(piece.kind);
+                let (p_mg, p_eg) = pst_contribution(piece, sq);
+                mg += p_mg;
+                eg += p_eg;
+            }
+        }
+
+        assert_eq!(board.occupied(), colors[0] | colors[1]);
+        for pi in 0..6 {
+            assert_eq!(board.bb_piece[pi], pieces[pi], "bitboard pièce {}", pi);
+        }
+        for ci in 0..2 {
+            assert_eq!(board.bb_color[ci], colors[ci], "bitboard couleur {}", ci);
+            for pi in 0..6 {
+                assert_eq!(board.eval_counts[ci][pi], counts[ci][pi]);
+            }
+        }
+        assert_eq!(board.eval_phase(), phase);
+        assert_eq!(board.pst_accumulator(), (mg, eg));
+    }
+
+    fn play(board: &mut Board, uci: &str) {
+        let from = alg_to_square(&uci[0..2]).unwrap();
+        let to = alg_to_square(&uci[2..4]).unwrap();
+        let promotion = match uci.as_bytes().get(4) {
+            Some(b'q') => Some(PieceType::Queen),
+            Some(b'r') => Some(PieceType::Rook),
+            Some(b'b') => Some(PieceType::Bishop),
+            Some(b'n') => Some(PieceType::Knight),
+            _ => None,
+        };
+        let mv = legal_moves(board)
+            .into_iter()
+            .find(|m| m.from == from && m.to == to && m.promotion == promotion)
+            .unwrap_or_else(|| panic!("coup illégal dans le test: {}", uci));
+        board.make_move(&mv);
+        assert_caches(board);
+    }
+
+    #[test]
+    fn bitboards_and_eval_cache_match_initial_position() {
+        assert_caches(&Board::new());
+        assert_eq!(Board::new().color_bb(Color::White).count_ones(), 16);
+        assert_eq!(Board::new().piece_bb(PieceType::Knight).count_ones(), 4);
+    }
+
+    #[test]
+    fn caches_survive_castling_en_passant_and_promotion() {
+        let mut board = Board::new();
+        for uci in [
+            "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "e1g1",
+        ] {
+            play(&mut board, uci);
+        }
+
+        let mut ep = Board::from_fen("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1").unwrap();
+        assert_caches(&ep);
+        play(&mut ep, "e5d6");
+
+        let mut promo = Board::from_fen("k7/4P3/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        assert_caches(&promo);
+        play(&mut promo, "e7e8q");
+    }
+
+    #[test]
+    fn attackers_to_finds_each_piece_type() {
+        let board = Board::from_fen("4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1").unwrap();
+        let attackers = board.attackers_to(35, Color::White);
+        assert_ne!(attackers & square_bit(11), 0, "tour en d2 attaque d5");
+        assert_eq!(attackers & square_bit(4), 0, "roi blanc n'attaque pas d5");
     }
 }
