@@ -58,37 +58,58 @@ fn dirs_for(kind: PieceType) -> Option<&'static [(i8, i8)]> {
 /// Détecte tous les motifs tactiques et renvoie (mg, eg) du point de vue des
 /// Blancs (positif = avantage blanc).
 pub fn evaluate_patterns(board: &Board) -> (i32, i32) {
-    let (white_mg, white_eg) = evaluate_for_color(board, Color::White);
-    let (black_mg, black_eg) = evaluate_for_color(board, Color::Black);
-    (white_mg - black_mg, white_eg - black_eg)
+    let (wmg, weg, bmg, beg) = evaluate_patterns_both(board);
+    (wmg - bmg, weg - beg)
 }
 
-/// Évalue les motifs d'une couleur donnée. Les bonus sont toujours positifs
-/// pour cette couleur ; la soustraction entre camps se fait dans
-/// `evaluate_patterns`.
-fn evaluate_for_color(board: &Board, color: Color) -> (i32, i32) {
-    let mut mg = 0i32;
-    let mut eg = 0i32;
-    let enemy = color.opposite();
+fn evaluate_patterns_both(board: &Board) -> (i32, i32, i32, i32) {
+    let mut wmg = 0i32;
+    let mut weg = 0i32;
+    let mut bmg = 0i32;
+    let mut beg = 0i32;
     let occupied = board.occupied();
-    let our_pieces = board.color_bb(color);
-    let enemy_pieces = board.color_bb(enemy);
+    let white_pieces = board.color_bb(Color::White);
+    let black_pieces = board.color_bb(Color::Black);
+    let white_sliders = white_pieces
+        & (board.piece_bb(PieceType::Rook) | board.piece_bb(PieceType::Bishop) | board.piece_bb(PieceType::Queen));
+    let black_sliders = black_pieces
+        & (board.piece_bb(PieceType::Rook) | board.piece_bb(PieceType::Bishop) | board.piece_bb(PieceType::Queen));
 
-    // --- Clouages : un de nos fous/tours/dame aligne une pièce ennemie avec le roi ennemi.
-    let mut pinners = board.piece_bb(PieceType::Rook)
-        | board.piece_bb(PieceType::Bishop)
-        | board.piece_bb(PieceType::Queen);
-    pinners &= our_pieces;
+    // Clouages pour blancs
+    for_each_pin(board, Color::White, white_sliders, occupied, &mut wmg, &mut weg);
+    for_each_pin(board, Color::Black, black_sliders, occupied, &mut bmg, &mut beg);
+
+    // Fourchettes pour blancs
+    for_each_fork(board, Color::White, white_pieces, occupied, &mut wmg, &mut weg);
+    for_each_fork(board, Color::Black, black_pieces, occupied, &mut bmg, &mut beg);
+
+    // Batteries pour blancs
+    for_each_battery(board, Color::White, white_sliders, &mut wmg, &mut weg);
+    for_each_battery(board, Color::Black, black_sliders, &mut bmg, &mut beg);
+
+    (wmg, weg, bmg, beg)
+}
+
+fn for_each_pin(
+    board: &Board,
+    color: Color,
+    mut pinners: u64,
+    occupied: u64,
+    mg: &mut i32,
+    eg: &mut i32,
+) {
+    let enemy = color.opposite();
     while let Some(pinner_sq) = pop_lsb(&mut pinners) {
-        let pinner = board.get(pinner_sq).expect("pièce présente");
+        let pinner = match board.get(pinner_sq) {
+            Some(p) => p,
+            None => continue,
+        };
         let Some(dirs) = dirs_for(pinner.kind) else {
             continue;
         };
         for &(dr, df) in dirs {
             let mut r = (pinner_sq / 8) as i8 + dr;
             let mut f = (pinner_sq % 8) as i8 + df;
-
-            // Première pièce rencontrée sur le rayon.
             let mut first: Option<(i8, i8)> = None;
             while on_board(r, f) {
                 let sq = (r as u8) * 8 + f as u8;
@@ -103,12 +124,13 @@ fn evaluate_for_color(board: &Board, color: Color) -> (i32, i32) {
                 continue;
             };
             let first_sq = (fr as u8) * 8 + ff as u8;
-            let front = board.get(first_sq).expect("pièce présente");
+            let front = match board.get(first_sq) {
+                Some(p) => p,
+                None => continue,
+            };
             if front.color != enemy {
                 continue;
             }
-
-            // Regarde derrière la pièce ennemie pour trouver le roi ou une pièce plus précieuse.
             let mut nr = fr + dr;
             let mut nf = ff + df;
             let mut absolute = false;
@@ -128,28 +150,35 @@ fn evaluate_for_color(board: &Board, color: Color) -> (i32, i32) {
                 nr += dr;
                 nf += df;
             }
-
             let victim_val = piece_val(front.kind);
             if absolute {
-                // Clouage absolu : la pièce ne peut pas bouger sans exposer le roi.
                 let strength = victim_val.saturating_sub(piece_val(pinner.kind) / 2).max(0);
-                mg += strength / 4;
-                eg += strength / 8;
+                *mg += strength / 4;
+                *eg += strength / 8;
             } else if victim_val > 100 && behind_val > victim_val {
-                // Clouage relatif : bouger exposerait une pièce plus précieuse.
                 let strength = behind_val - victim_val;
-                mg += strength / 8;
-                eg += strength / 16;
+                *mg += strength / 8;
+                *eg += strength / 16;
             }
         }
     }
+    let _ = occupied;
+}
 
-    // --- Fourchettes : une de nos pièces attaque au moins deux pièces ennemies
-    //     de valeur (dame, tour, fou, cavalier).
-    let valuable =
-        board.piece_bb(PieceType::Queen) | board.piece_bb(PieceType::Rook)
-            | board.piece_bb(PieceType::Bishop)
-            | board.piece_bb(PieceType::Knight);
+fn for_each_fork(
+    board: &Board,
+    color: Color,
+    our_pieces: u64,
+    occupied: u64,
+    mg: &mut i32,
+    eg: &mut i32,
+) {
+    let enemy = color.opposite();
+    let enemy_pieces = board.color_bb(enemy);
+    let valuable = board.piece_bb(PieceType::Queen)
+        | board.piece_bb(PieceType::Rook)
+        | board.piece_bb(PieceType::Bishop)
+        | board.piece_bb(PieceType::Knight);
     let mut forkers = our_pieces
         & (board.piece_bb(PieceType::Knight)
             | board.piece_bb(PieceType::Bishop)
@@ -158,18 +187,18 @@ fn evaluate_for_color(board: &Board, color: Color) -> (i32, i32) {
             | board.piece_bb(PieceType::Pawn)
             | board.piece_bb(PieceType::King));
     while let Some(forker_sq) = pop_lsb(&mut forkers) {
-        let forker = board.get(forker_sq).expect("pièce présente");
+        let forker = match board.get(forker_sq) {
+            Some(p) => p,
+            None => continue,
+        };
         let attack_mask = match forker.kind {
             PieceType::Knight => KNIGHT_ATTACKS[forker_sq as usize],
             PieceType::Bishop => bishop_attacks(forker_sq, occupied),
             PieceType::Rook => rook_attacks(forker_sq, occupied),
-            PieceType::Queen => {
-                rook_attacks(forker_sq, occupied) | bishop_attacks(forker_sq, occupied)
-            }
+            PieceType::Queen => rook_attacks(forker_sq, occupied) | bishop_attacks(forker_sq, occupied),
             PieceType::Pawn => pawn_attacks_from(forker_sq, color),
             PieceType::King => KING_ATTACKS[forker_sq as usize],
         };
-
         let targets = attack_mask & valuable & enemy_pieces;
         let count = targets.count_ones();
         if count >= 2 {
@@ -181,40 +210,42 @@ fn evaluate_for_color(board: &Board, color: Color) -> (i32, i32) {
                 PieceType::Pawn => 80,
                 PieceType::King => 10,
             };
-            mg += strength * count as i32 / 2;
-            eg += strength * count as i32 / 4;
+            *mg += strength * count as i32 / 2;
+            *eg += strength * count as i32 / 4;
         }
     }
+}
 
-    // --- Batteries : deux de nos pièces glissantes sur la même ligne, chemin
-    //     dégagé. Chaque paire est comptée une seule fois (a < b).
-    let our_sliders = our_pieces
-        & (board.piece_bb(PieceType::Rook)
-            | board.piece_bb(PieceType::Bishop)
-            | board.piece_bb(PieceType::Queen));
-    let mut a_bits = our_sliders;
+fn for_each_battery(
+    board: &Board,
+    color: Color,
+    mut a_bits: u64,
+    mg: &mut i32,
+    eg: &mut i32,
+) {
     while let Some(a) = pop_lsb(&mut a_bits) {
-        // Ne considérer que les pièces d'index supérieur pour éviter les doublons.
         let higher_mask = if a == 63 { 0 } else { !0u64 << (a + 1) };
-        let mut b_bits = our_sliders & higher_mask;
+        let mut b_bits = a_bits & higher_mask;
         while let Some(b) = pop_lsb(&mut b_bits) {
-            let pa = board.get(a).expect("pièce présente");
-            let pb = board.get(b).expect("pièce présente");
-
+            let pa = match board.get(a) {
+                Some(p) => p,
+                None => continue,
+            };
+            let pb = match board.get(b) {
+                Some(p) => p,
+                None => continue,
+            };
             let ar = (a / 8) as i8;
             let af = (a % 8) as i8;
             let br = (b / 8) as i8;
             let bf = (b % 8) as i8;
             let dr = br - ar;
             let df = bf - af;
-
             let orthogonal = (dr == 0) != (df == 0);
             let diagonal = dr != 0 && dr.abs() == df.abs();
             if !orthogonal && !diagonal {
                 continue;
             }
-
-            // Les deux pièces doivent pouvoir glisser le long de cette ligne.
             let a_ok = if orthogonal {
                 matches!(pa.kind, PieceType::Rook | PieceType::Queen)
             } else {
@@ -228,8 +259,6 @@ fn evaluate_for_color(board: &Board, color: Color) -> (i32, i32) {
             if !a_ok || !b_ok {
                 continue;
             }
-
-            // Chemin dégagé entre les deux pièces ?
             let step_r = dr.signum();
             let step_f = df.signum();
             let mut r = ar + step_r;
@@ -245,15 +274,12 @@ fn evaluate_for_color(board: &Board, color: Color) -> (i32, i32) {
                 f += step_f;
             }
             if clear {
-                // La batterie vaut surtout par la pièce arrière protégeant l'avant.
                 let strength = piece_val(pa.kind).min(piece_val(pb.kind)) / 4;
-                mg += strength / 2;
-                eg += strength / 4;
+                *mg += strength / 2;
+                *eg += strength / 4;
             }
         }
     }
-
-    (mg, eg)
 }
 
 #[cfg(test)]
