@@ -667,11 +667,10 @@ impl Searcher {
         } else {
             classical
         };
-        let contempt = if board.turn == Color::White {
-            self.cfg.contempt
-        } else {
-            -self.cfg.contempt
-        };
+        let phase = board.eval_phase().min(PHASE_MAX);
+        let contempt_base = self.cfg.contempt;
+        let adaptive = if phase < 8 { contempt_base.saturating_add(5) } else { contempt_base };
+        let contempt = if board.turn == Color::White { adaptive } else { -adaptive };
         let result = base + contempt as f64;
         self.eval_cache.set(key, result);
         result
