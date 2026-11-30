@@ -277,10 +277,10 @@ fn king_safety(board: &Board, queens: &[i32; 2], cfg: &EvalConfig) -> (i32, i32)
         }
 
         let enemy_queen = queens[color_index(enemy)] > 0;
-        let mg_penalty = missing_shield * 8 + if enemy_queen { missing_shield * 8 } else { 0 };
-        let eg_penalty = missing_shield * 2;
+        let mg_penalty = missing_shield * 12 + if enemy_queen { missing_shield * 14 } else { 0 };
+        let eg_penalty = missing_shield * 3;
         let home_square = if color == Color::White { 4 } else { 60 };
-        let home_bonus = if king_sq == home_square { 8 } else { 0 };
+        let home_bonus = if king_sq == home_square { 12 } else { 0 };
 
         mg += EvalConfig::scale(s * (home_bonus - mg_penalty), cfg.king_safety_pct);
         eg += EvalConfig::scale(s * (home_bonus / 2 - eg_penalty), cfg.king_safety_pct);
@@ -302,9 +302,9 @@ fn threat_bonus(board: &Board, cfg: &EvalConfig) -> (i32, i32) {
             if board.is_attacked(sq, attacker) {
                 let victim_kind = board.get(sq).expect("pièce présente").kind;
                 let base = match victim_kind {
-                    PieceType::Knight | PieceType::Bishop => 8,
-                    PieceType::Rook => 12,
-                    PieceType::Queen => 20,
+                    PieceType::Knight | PieceType::Bishop => 10,
+                    PieceType::Rook => 15,
+                    PieceType::Queen => 25,
                     _ => 0,
                 };
                 mg += EvalConfig::scale(s * base, cfg.threats_pct);

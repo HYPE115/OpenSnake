@@ -160,15 +160,18 @@ pub fn adjust_score_for_safety(
         return base_score;
     }
 
+    // Pénalité immédiate si SEE est très négatif (capture perdante évidente).
+    let see_score = see(board, m);
+    let see_penalty = if see_score < -200 { (see_score as f64) * 0.8 } else { 0.0 };
+
     if is_move_materially_safe(board, m, max_ply) {
-        return base_score;
+        return base_score + see_penalty;
     }
 
-    // Estimer la valeur de la pièce la plus menacée pour moduler la pénalité.
     let threatened_value = most_threatened_piece_value(board, m);
     let penalty = MATERIAL_UNSAFE_PENALTY_BASE * (1.0 + threatened_value as f64 / 900.0);
 
-    base_score + penalty
+    base_score + penalty + see_penalty
 }
 
 /// Estime la valeur (en centipawns) de la pièce la plus menacée par le coup `m`
