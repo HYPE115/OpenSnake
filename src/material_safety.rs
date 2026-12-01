@@ -162,7 +162,28 @@ pub fn adjust_score_for_safety(
 
     // Pénalité immédiate si SEE est très négatif (capture perdante évidente).
     let see_score = see(board, m);
-    let see_penalty = if see_score < -200 { (see_score as f64) * 0.8 } else { 0.0 };
+    let mut see_penalty = if see_score < -200 { (see_score as f64) * 0.8 } else { 0.0 };
+
+    // Heuristique "graphe de recaptures" (approx #1) : après m, si l'adversaire
+    // a une capture gagnante immédiate (SEE>=80) et on ne peut pas bien recapturer,
+    // pénaliser.
+    let mut next = *board;
+    next.make_move(m);
+    if !next.is_in_check(next.turn) {
+        let mut worst_reply_see: i32 = 0;
+        for reply in legal_moves(&next) {
+            if !is_capture(&next, &reply) {
+                continue;
+            }
+            let s = see(&next, &reply);
+            if s > worst_reply_see {
+                worst_reply_see = s;
+            }
+        }
+        if worst_reply_see >= 80 {
+            see_penalty += -(worst_reply_see as f64) * 0.5;
+        }
+    }
 
     if is_move_materially_safe(board, m, max_ply) {
         return base_score + see_penalty;
