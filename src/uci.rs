@@ -160,6 +160,7 @@ fn wdl_from_cp(cp: f64) -> (u32, u32, u32) {
 /// Budget de réflexion avec horloge : le délai « humain » reste borné par le
 /// temps alloué. Sans ça, un ELO faible (~950 ms de délai) jouait près d'une
 /// seconde par coup en 5+0.05 et perdait au chrono.
+/// Heuristique risk-aware (#5) : en blitz serré, éviter un budget trop petit.
 fn clock_budget(
     time: &TimeConfig,
     remaining: u64,
@@ -170,6 +171,12 @@ fn clock_budget(
     let allocated = time
         .allocate_time_ms(None, Some(remaining), increment, moves_to_go)
         .unwrap_or(0);
+    // Risk-aware: si peu de temps restant et budget minuscule, booster légèrement
+    let allocated = if remaining < 5000 && allocated < 150 {
+        allocated.max(remaining / 30).min(remaining.saturating_sub(50).max(1))
+    } else {
+        allocated
+    };
     let cap = remaining.saturating_mul(time.delay_cap_pct) / 100;
     let wait = delay.min(cap).min(allocated);
     (allocated, wait)
