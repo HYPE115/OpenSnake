@@ -140,15 +140,19 @@ fn opponent_can_win_material(board: &Board, depth: u32) -> bool {
     false
 }
 
-/// Pénalité appliquée (en centipawns) à un coup jugé tactiquement dangereux.
-/// La pénalité est proportionnelle à la valeur de la pièce la plus menacée.
-pub const MATERIAL_UNSAFE_PENALTY_BASE: f64 = -300.0;
+/// Pénalité appliquée (en centipawns) à un coup dont le SEE est franchement
+/// négatif. Les anciennes heuristiques (graphe de recaptures + danger matériel
+/// sur N plis) pénalisaient aussi des coups parfaitement valides : elles ont
+/// été retirées car elles faisaient perdre beaucoup plus de points qu'elles
+/// n'en sauvaient. La recherche principale et la quiescence gèrent déjà ces
+/// échanges ; on ne garde ici qu'un filet de sécurité très conservateur.
+pub const MATERIAL_UNSAFE_SEE_THRESHOLD: i32 = -150;
+pub const MATERIAL_UNSAFE_SEE_SCALE: f64 = 0.5;
 
 /// Calcule un ajustement de score basé sur la sécurité matérielle du coup.
 ///
-/// - Si le coup est sûr : retourne `base_score` inchangé.
-/// - Si le coup est dangereux : retourne `base_score` moins une pénalité
-///   proportionnelle à la valeur de la pièce qui serait perdue.
+/// Seules les captures franchement perdantes (SEE < -150) sont pénalisées.
+/// `max_ply` module l'intensité de la pénalité (0 = désactivé, 12 = maximale).
 pub fn adjust_score_for_safety(
     board: &Board,
     m: &Move,
@@ -156,63 +160,19 @@ pub fn adjust_score_for_safety(
     max_ply: u32,
     enabled: bool,
 ) -> f64 {
-    if !enabled {
+    if !enabled || max_ply == 0 {
         return base_score;
     }
 
-    // Pénalité immédiate si SEE est très négatif (capture perdante évidente).
+    // L'option TacticalSafetyDepth module l'intensité du filet sans réactiver
+    // les heuristiques hasardeuses : 0 = désactivé, 12 = pénalité complète.
+    let depth_scale = (max_ply.min(12) as f64 / 12.0).max(0.1);
     let see_score = see(board, m);
-    let mut see_penalty = if see_score < -200 { (see_score as f64) * 0.8 } else { 0.0 };
-
-    // Heuristique "graphe de recaptures" (approx #1) : après m, si l'adversaire
-    // a une capture gagnante immédiate (SEE>=80) et on ne peut pas bien recapturer,
-    // pénaliser.
-    let mut next = *board;
-    next.make_move(m);
-    if !next.is_in_check(next.turn) {
-        let mut worst_reply_see: i32 = 0;
-        for reply in legal_moves(&next) {
-            if !is_capture(&next, &reply) {
-                continue;
-            }
-            let s = see(&next, &reply);
-            if s > worst_reply_see {
-                worst_reply_see = s;
-            }
-        }
-        if worst_reply_see >= 80 {
-            see_penalty += -(worst_reply_see as f64) * 0.5;
-        }
+    if see_score < MATERIAL_UNSAFE_SEE_THRESHOLD {
+        base_score + (see_score as f64) * MATERIAL_UNSAFE_SEE_SCALE * depth_scale
+    } else {
+        base_score
     }
-
-    if is_move_materially_safe(board, m, max_ply) {
-        return base_score + see_penalty;
-    }
-
-    let threatened_value = most_threatened_piece_value(board, m);
-    let penalty = MATERIAL_UNSAFE_PENALTY_BASE * (1.0 + threatened_value as f64 / 900.0);
-
-    base_score + penalty + see_penalty
-}
-
-/// Estime la valeur (en centipawns) de la pièce la plus menacée par le coup `m`
-/// une fois joué, du point de vue du camp adverse. Retourne 0 si aucune pièce
-/// n'est clairement menacée.
-fn most_threatened_piece_value(board: &Board, m: &Move) -> i32 {
-    let mut next = *board;
-    next.make_move(m);
-
-    let mut max_val = 0i32;
-    for mv in legal_moves(&next) {
-        if !is_capture(&next, &mv) {
-            continue;
-        }
-        let victim = next.get(mv.to).map(|p| simple_material_value(p.kind)).unwrap_or(0);
-        if victim > max_val {
-            max_val = victim;
-        }
-    }
-    max_val
 }
 
 /// Retourne `true` si le camp à jouer a une capture immédiate qui gagne ou
@@ -277,6 +237,33 @@ mod tests {
             (adjusted - 50.0).abs() < 1.0,
             "un coup sûr ne doit pas être pénalisé, obtenu {}",
             adjusted
+        );
+    }
+
+    #[test]
+    fn losing_capture_is_penalized_but_sacrifice_with_compensation_is_not() {
+        // e5 protège d4 : Rxd4 perd une tour contre un pion (SEE -400).
+        let board = Board::from_fen("4k3/8/8/4p3/3p4/8/3R4/4K3 w - - 0 1")
+            .expect("FEN invalide");
+        let rook_takes = Move::new(11, 27, None); // d2 -> d4
+        assert!(legal_moves(&board).contains(&rook_takes));
+        let adjusted = adjust_score_for_safety(&board, &rook_takes, 50.0, 12, true);
+        assert!(
+            adjusted < -100.0,
+            "capture perdante devrait être pénalisée, obtenu {}",
+            adjusted
+        );
+
+        // Un sacrifice de pion sans contre-mesure immédiate (b7-b5) ne doit pas
+        // être pénalisé : la recherche évalue déjà la compensation.
+        let start = Board::new();
+        let b5 = Move::new(9, 25, None);
+        let adjusted = adjust_score_for_safety(&start, &b5, 50.0, 12, true);
+        assert_eq!(adjusted, 50.0);
+        assert_eq!(
+            adjust_score_for_safety(&board, &rook_takes, 50.0, 0, true),
+            50.0,
+            "TacticalSafetyDepth=0 doit désactiver le filet"
         );
     }
 

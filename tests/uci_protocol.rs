@@ -145,11 +145,23 @@ fn uci_handshake_sends_id_and_options() {
         handshake.iter().any(|l| l.starts_with("option name UseAdaptiveEval")),
         "UseAdaptiveEval manquant"
     );
+    assert!(
+        handshake.iter().any(|l| l.starts_with("option name UseRlEval")),
+        "UseRlEval manquant"
+    );
+    assert!(
+        handshake.iter().any(|l| l.starts_with("option name RlEvalPct")),
+        "RlEvalPct manquant"
+    );
+    assert!(
+        handshake.iter().any(|l| l.starts_with("option name RlWeightsPath")),
+        "RlWeightsPath manquant"
+    );
     let option_count = handshake
         .iter()
         .filter(|l| l.starts_with("option name "))
         .count();
-    assert_eq!(option_count, 104, "nombre d'options UCI attendu : 104");
+    assert_eq!(option_count, 107, "nombre d'options UCI attendu : 107");
 }
 
 #[test]
@@ -315,6 +327,33 @@ fn uci_ponder_option_and_go() {
         "bestmove doit contenir 'ponder' quand Ponder est activé, obtenu: {}",
         line
     );
+}
+
+#[test]
+fn uci_rl_options_and_status() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    engine.read_until("uciok");
+
+    engine.send("setoption name UseRlEval value true");
+    engine.send("setoption name RlEvalPct value 40");
+    engine.send("rl status");
+    let status = engine.read_until("info string rl model");
+    assert!(
+        status
+            .iter()
+            .any(|l| l.starts_with("info string rl model") && l.contains("pct 40")),
+        "statut RL inattendu: {:?}",
+        status
+    );
+
+    // Sans modèle chargé, l'option doit rester inoffensive et le moteur légal.
+    engine.send("position startpos");
+    engine.send("go depth 2");
+    let output = engine.read_until("bestmove");
+    let bestmove = extract_bestmove(&output);
+    assert!(is_valid_uci_move(&bestmove), "bestmove RL: {}", bestmove);
+    assert_ne!(bestmove, "0000");
 }
 
 #[test]

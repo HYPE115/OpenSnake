@@ -14,6 +14,10 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// ELO par défaut : profondeur 6, sans erreurs aléatoires, validé en blitz
+/// contre Stockfish skill 0/1 (meilleur compromis que 1500 ou 9999).
+const DEFAULT_ELO: u32 = 2000;
+
 /// Protocole UCI (Universal Chess Interface).
 /// Cute Chess pilote le moteur via stdin/stdout : `position ...`, `go ...`, puis `bestmove`.
 pub struct Uci {
@@ -47,6 +51,12 @@ pub struct Uci {
     sprt: SprtState,
     /// Utiliser l'évaluation NNUE (HalfKP) au lieu de l'évaluation classique.
     use_nnue: bool,
+    /// Utiliser le modèle de valeur appris par renforcement (`rl.rs`).
+    use_rl_eval: bool,
+    /// Pourcentage du modèle RL mélangé à l'évaluation classique.
+    rl_eval_pct: i32,
+    /// Chemin du fichier de poids RL.
+    rl_weights_path: String,
     /// Une recherche principale vient de se terminer et on doit encore calculer
     /// le coup ponder / envoyer `bestmove ... ponder ...`.
     expect_ponder: bool,
@@ -171,9 +181,13 @@ fn clock_budget(
     let allocated = time
         .allocate_time_ms(None, Some(remaining), increment, moves_to_go)
         .unwrap_or(0);
-    // Risk-aware: si peu de temps restant et budget minuscule, booster légèrement
-    let allocated = if remaining < 5000 && allocated < 150 {
-        allocated.max(remaining / 30).min(remaining.saturating_sub(50).max(1))
+    // Risk-aware: en blitz serré, ne jamais tomber sous une part raisonnable
+    // de l'horloge restante (la marge de sécurité ne doit pas manger tout le
+    // temps de réflexion). Le plancher suit MovesToGoDefault.
+    let moves = time.moves_to_go_default.max(1);
+    let floor = remaining / moves;
+    let allocated = if remaining <= 5_000 && allocated < floor {
+        floor.min(remaining.saturating_sub(50).max(1))
     } else {
         allocated
     };
@@ -187,7 +201,7 @@ impl Uci {
         Uci {
             board: Board::new(),
             searcher: Searcher::new(),
-            elo: 1500,
+            elo: DEFAULT_ELO,
             hash_mb: 64,
             threads: 1,
             multipv: 1,
@@ -209,6 +223,9 @@ impl Uci {
             ponder_search: None,
             sprt: SprtState::default(),
             use_nnue: false,
+            use_rl_eval: false,
+            rl_eval_pct: 30,
+            rl_weights_path: String::new(),
         }
     }
 
@@ -317,7 +334,13 @@ impl Uci {
         self.send(out, "id author OpenSnake");
 
         // Options UCI classiques.
-        self.send(out, "option name UCI_Elo type spin default 1500 min 1 max 9999");
+        self.send(
+            out,
+            &format!(
+                "option name UCI_Elo type spin default {} min 1 max 9999",
+                DEFAULT_ELO
+            ),
+        );
         self.send(
             out,
             "option name UCI_LimitStrength type check default true",
@@ -334,6 +357,10 @@ impl Uci {
         self.send(out, "option name SyzygyPath type string default ");
         self.send(out, "option name SyzygyProbePieces type spin default 6 min 1 max 10");
         self.send(out, "option name UseNNUE type check default false");
+        // Apprentissage par renforcement : modèle de valeur appris sur PGN.
+        self.send(out, "option name UseRlEval type check default false");
+        self.send(out, "option name RlEvalPct type spin default 30 min 0 max 100");
+        self.send(out, "option name RlWeightsPath type string default ");
         // SPRT : test séquentiel pour comparer la force de deux moteurs.
         self.send(out, "option name SprtElo0 type spin default -5 min -9999 max 9999");
         self.send(out, "option name SprtElo1 type spin default 5 min -9999 max 9999");
@@ -555,6 +582,12 @@ impl Uci {
                     }
                 }
             }
+            "rl" | "rltrain" => {
+                // Apprentissage par renforcement (valeur Monte-Carlo/TD(1)).
+                //   rl train <fichier.pgn> [epochs] [lr]
+                //   rl status | rl save <fichier> | rl load <fichier> | rl clear
+                self.cmd_rl(parts, out);
+            }
             _ => {
                 // Commande inconnue, ignorée (comme le demande la spec UCI).
             }
@@ -664,12 +697,16 @@ impl Uci {
             }
             "reset" => {
                 self.searcher = Searcher::new();
-                self.elo = 1500;
+                self.elo = DEFAULT_ELO;
                 self.hash_mb = 64;
                 self.threads = 1;
                 self.multipv = 1;
                 self.analyse_mode = false;
                 self.limit_strength = true;
+                self.ponder = false;
+                self.ponder_move = None;
+                self.expect_ponder = false;
+                self.ponder_search = None;
                 self.move_delay_ms = 0;
                 self.move_delay_jitter_ms = 0;
                 self.time = TimeConfig::new();
@@ -678,6 +715,12 @@ impl Uci {
                 self.syzygy_path = String::new();
                 self.syzygy_probe_pieces = 6;
                 self.use_nnue = false;
+                self.use_rl_eval = false;
+                self.rl_eval_pct = 30;
+                self.rl_weights_path.clear();
+                crate::rl::set_enabled(false);
+                crate::rl::set_blend_pct(30);
+                crate::rl::clear_model();
                 self.sprt.reset();
                 self.book = BookConfig::new();
                 self.book_history = Some(Vec::new());
@@ -741,12 +784,29 @@ impl Uci {
             "syzygypath" => {
                 self.syzygy_path = value.to_string();
             }
-            "syzygyproieces" => {
+            "syzygyprobepieces" => {
                 if let Ok(v) = value.parse::<u8>() {
                     self.syzygy_probe_pieces = v.clamp(1, 10);
                 }
             }
             "usennue" => self.use_nnue = parse_bool(value),
+            // Apprentissage par renforcement : modèle de valeur appris.
+            "userleval" => {
+                self.use_rl_eval = parse_bool(value);
+                crate::rl::set_enabled(self.use_rl_eval);
+            }
+            "rlevalpct" => {
+                if let Ok(v) = value.parse::<i32>() {
+                    self.rl_eval_pct = v.clamp(0, 100);
+                    crate::rl::set_blend_pct(self.rl_eval_pct);
+                }
+            }
+            "rlweightspath" => {
+                self.rl_weights_path = value.to_string();
+                if !value.is_empty() {
+                    let _ = crate::rl::load_model(value);
+                }
+            }
             // SPRT : test séquentiel pour comparer la force de deux moteurs.
             "sprtelo0" => {
                 if let Ok(v) = value.parse::<f64>() {
@@ -780,6 +840,143 @@ impl Uci {
                 };
             }
             _ => {}
+        }
+    }
+
+    /// Commandes d'apprentissage par renforcement : `rl train|status|save|load|clear`.
+    fn cmd_rl(&mut self, mut parts: std::str::SplitWhitespace, out: &mut io::StdoutLock) {
+        let sub = parts.next().unwrap_or("status");
+        match sub {
+            "train" => {
+                let path = match parts.next() {
+                    Some(p) if !p.is_empty() => p,
+                    _ => {
+                        self.send(
+                            out,
+                            "info string rl usage: rl train <fichier.pgn> [epochs] [learning_rate]",
+                        );
+                        return;
+                    }
+                };
+                let epochs = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(300)
+                    .clamp(1, 10_000);
+                let lr = parts
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.005);
+                self.send(
+                    out,
+                    &format!(
+                        "info string rl training {} epochs {} lr {:.4} (Monte-Carlo/TD(1) value learning)",
+                        path, epochs, lr
+                    ),
+                );
+                let cfg = crate::rl::RlTrainConfig {
+                    epochs,
+                    learning_rate: lr,
+                    l2: 1e-4,
+                };
+                match crate::rl::train_from_pgn(path, cfg) {
+                    Ok((model, stats, report)) => {
+                        let loss = report.final_loss;
+                        crate::rl::install_model(model);
+                        self.send(
+                            out,
+                            &format!(
+                                "info string rl done games {} parsed {} positions {} moves {} loss {:.6} errors {} skipped_tokens {}",
+                                stats.games,
+                                stats.parsed_games,
+                                report.positions,
+                                stats.moves,
+                                loss,
+                                stats.error_count,
+                                stats.skipped_tokens
+                            ),
+                        );
+                        for err in stats.errors.iter().take(3) {
+                            self.send(out, &format!("info string rl parse warning: {}", err));
+                        }
+                        self.rl_weights_path.clear();
+                        self.send(
+                            out,
+                            "info string rl model loaded; use setoption name UseRlEval value true and RlEvalPct to enable it",
+                        );
+                    }
+                    Err(err) => self.send(out, &format!("info string rl error: {}", err)),
+                }
+            }
+            "status" => match crate::rl::model_summary() {
+                Some((games, positions, loss)) => self.send(
+                    out,
+                    &format!(
+                        "info string rl model games {} positions {} loss {:.6} enabled {} pct {} path {}",
+                        games,
+                        positions,
+                        loss,
+                        crate::rl::enabled(),
+                        crate::rl::blend_pct(),
+                        if self.rl_weights_path.is_empty() {
+                            "<memory>"
+                        } else {
+                            &self.rl_weights_path
+                        }
+                    ),
+                ),
+                None => self.send(
+                    out,
+                    &format!(
+                        "info string rl model none enabled {} pct {} path {}",
+                        crate::rl::enabled(),
+                        crate::rl::blend_pct(),
+                        if self.rl_weights_path.is_empty() {
+                            "<none>"
+                        } else {
+                            &self.rl_weights_path
+                        }
+                    ),
+                ),
+            },
+            "save" => {
+                let path = parts.next().unwrap_or("");
+                if path.is_empty() {
+                    self.send(out, "info string rl usage: rl save <fichier>");
+                    return;
+                }
+                match crate::rl::save_model(path) {
+                    Ok(()) => {
+                        self.rl_weights_path = path.to_string();
+                        self.send(out, &format!("info string rl saved {}", path));
+                    }
+                    Err(err) => self.send(out, &format!("info string rl error: {}", err)),
+                }
+            }
+            "load" => {
+                let path = parts.next().unwrap_or("");
+                if path.is_empty() {
+                    self.send(out, "info string rl usage: rl load <fichier>");
+                    return;
+                }
+                match crate::rl::load_model(path) {
+                    Ok(()) => {
+                        self.rl_weights_path = path.to_string();
+                        self.send(out, &format!("info string rl loaded {}", path));
+                    }
+                    Err(err) => self.send(out, &format!("info string rl error: {}", err)),
+                }
+            }
+            "clear" => {
+                crate::rl::clear_model();
+                self.rl_weights_path.clear();
+                self.send(out, "info string rl model cleared");
+            }
+            _ => self.send(
+                out,
+                "info string rl usage: rl train <pgn> [epochs] [lr] | rl status | rl save <f> | rl load <f> | rl clear",
+            ),
         }
     }
 
@@ -1231,7 +1428,14 @@ mod tests {
         let delay = time.delay_ms(1500);
         let (limit, wait) = clock_budget(&time, 5_000, 50, 30, delay);
         let allocated = time.allocate_time_ms(None, Some(5_000), 50, 30).unwrap();
-        assert_eq!(limit, allocated);
+        let floor = 5_000 / time.moves_to_go_default.max(1);
+        assert!(
+            limit >= allocated && limit >= floor,
+            "limit={} allocated={} floor={}",
+            limit,
+            allocated,
+            floor
+        );
         assert!(wait <= limit, "wait={} limit={}", wait, limit);
         assert!(limit < 1_000, "budget blitz trop long : {} ms", limit);
     }
@@ -1247,6 +1451,7 @@ mod tests {
         uci.cmd_setoption("name DelayCapPct value 20".split_whitespace());
         uci.cmd_setoption("name UCI_ShowWDL value true".split_whitespace());
         uci.cmd_setoption("name Contempt value 25".split_whitespace());
+        uci.cmd_setoption("name SyzygyProbePieces value 5".split_whitespace());
 
         assert!(!uci.searcher.cfg.use_tt);
         assert_eq!(uci.searcher.cfg.lmr_min_depth, 6);
@@ -1256,6 +1461,7 @@ mod tests {
         assert_eq!(uci.time.delay_cap_pct, 20);
         assert!(uci.show_wdl);
         assert_eq!(uci.searcher.cfg.contempt, 25);
+        assert_eq!(uci.syzygy_probe_pieces, 5);
     }
 
     #[test]
@@ -1263,15 +1469,21 @@ mod tests {
         let mut uci = Uci::new();
         uci.cmd_setoption("name UseLMR value false".split_whitespace());
         uci.cmd_setoption("name Threads value 8".split_whitespace());
+        uci.cmd_setoption("name Ponder value true".split_whitespace());
+        uci.cmd_setoption("name SyzygyProbePieces value 5".split_whitespace());
         uci.cmd_setoption("name ClearHash".split_whitespace());
         uci.cmd_setoption("name ClearHistory".split_whitespace());
         assert!(!uci.searcher.cfg.use_lmr);
         assert_eq!(uci.threads, 8);
+        assert!(uci.ponder);
+        assert_eq!(uci.syzygy_probe_pieces, 5);
         uci.cmd_setoption("name Reset".split_whitespace());
         assert!(uci.searcher.cfg.use_lmr);
-        assert_eq!(uci.elo, 1500);
+        assert_eq!(uci.elo, DEFAULT_ELO);
         assert_eq!(uci.threads, 1);
         assert_eq!(uci.time.move_overhead_ms, 50);
+        assert!(!uci.ponder);
+        assert_eq!(uci.syzygy_probe_pieces, 6);
     }
 
     #[test]

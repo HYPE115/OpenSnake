@@ -332,7 +332,7 @@ impl SearchConfig {
             node_limit: 0,
             nps_limit: 0,
             elo_error_scale: 100,
-            elo_depth_offset: 0,
+            elo_depth_offset: 1,
             depth_floor: 1,
             depth_ceiling: 64,
             max_depth: 12,
@@ -379,11 +379,11 @@ impl SearchConfig {
             check("UseDeltaPruning", true),
             spin("DeltaMargin", "spin", 80, 0, 1000),
             check("UseTacticalSafety", true),
-            spin("TacticalSafetyDepth", "spin", 10, 1, 64),
+            spin("TacticalSafetyDepth", "spin", 12, 0, 64),
             spin("NodeLimit", "spin", 0, 0, 100_000_000),
             spin("NpsLimit", "spin", 0, 0, 10_000_000),
             spin("EloErrorScale", "spin", 100, 0, 200),
-            spin("EloDepthOffset", "spin", 0, -4, 4),
+            spin("EloDepthOffset", "spin", 1, -4, 4),
             spin("DepthFloor", "spin", 1, 1, 64),
             spin("DepthCeiling", "spin", 64, 1, 64),
             spin("MaxDepth", "spin", 12, 1, 64),
@@ -552,7 +552,7 @@ impl SearchConfig {
                 }
             }
             "tacticalsafetydepth" => {
-                if let Some(v) = parse_clamped(value, 1, 64) {
+                if let Some(v) = parse_clamped(value, 0, 64) {
                     self.tactical_safety_depth = v;
                 }
             }
@@ -602,9 +602,9 @@ impl TimeConfig {
             min_think_ms: 10,
             max_time_pct: 40,
             margin_pct: 5,
-            margin_min_ms: 100,
+            margin_min_ms: 25,
             increment_pct: 50,
-            moves_to_go_default: 30,
+            moves_to_go_default: 25,
             delay_cap_pct: 40,
             delay_numerator: 2_100_000,
             delay_offset: 700,
@@ -619,9 +619,9 @@ impl TimeConfig {
             spin("MinThinkTime", "spin", 10, 0, 60000),
             spin("MaxTimePct", "spin", 40, 1, 100),
             spin("MarginPct", "spin", 5, 0, 50),
-            spin("MarginMinMs", "spin", 100, 0, 5000),
+            spin("MarginMinMs", "spin", 25, 0, 5000),
             spin("IncrementPct", "spin", 50, 0, 100),
-            spin("MovesToGoDefault", "spin", 30, 1, 60),
+            spin("MovesToGoDefault", "spin", 25, 1, 60),
             spin("DelayCapPct", "spin", 40, 1, 100),
             spin("DelayNumerator", "spin", 2_100_000, 0, 10_000_000),
             spin("DelayOffset", "spin", 700, 1, 10000),
@@ -784,6 +784,15 @@ mod tests {
             count += 1;
         }
         assert!(count >= 60, "il devrait y avoir beaucoup d'options, got {}", count);
+    }
+
+    #[test]
+    fn tactical_safety_depth_zero_is_available_from_uci() {
+        let mut search = SearchConfig::new();
+        assert!(search.set("tacticalsafetydepth", "0"));
+        assert_eq!(search.tactical_safety_depth, 0);
+        assert!(search.set("tacticalsafetydepth", "-5"));
+        assert_eq!(search.tactical_safety_depth, 0);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::engine::{evaluate_with, PHASE_MAX};
 use crate::material_safety::adjust_score_for_safety;
 use crate::move_gen::{is_capture, is_promotion, legal_moves, see};
 use crate::nnue::evaluate_nnue_from_board;
+use crate::tables::piece_index;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
@@ -336,6 +337,22 @@ fn elo_error_chance(elo: u32) -> u32 {
     }
 }
 
+/// Vrai si la recherche racine doit calculer un score exact pour chaque coup.
+///
+/// MultiPV en a besoin pour afficher toutes les lignes. Les erreurs
+/// intentionnelles n'en ont besoin que si `elo_top_n(elo) > 1`, c'est-à-dire
+/// si un autre coup que le meilleur peut réellement être choisi. À partir de
+/// 1601 ELO, `elo_top_n` vaut 1 : forcer les scores exacts ne changerait jamais
+/// le coup joué mais reste nécessaire pour choisir correctement le meilleur
+/// coup (le chemin PVS racine renvoie des bornes, pas des scores exacts).
+fn needs_accurate_root_scores(elo: u32, root_full: bool, error_scale: u32) -> bool {
+    if root_full {
+        return true;
+    }
+    let chance = elo_error_chance(elo) * error_scale / 100;
+    chance > 0
+}
+
 /// Petit générateur de nombres aléatoires (LCG) pour choisir les erreurs.
 struct SimpleRng {
     state: u64,
@@ -380,6 +397,8 @@ struct MoveOrderContext<'a> {
     tt_move: Option<Move>,
     killers: &'a [Option<Move>; 2],
     history: &'a [[i32; 64]; 2],
+    /// Historique consolidé par motif (pièce + familles de cases).
+    pattern_history: &'a [[i32; 128]; 2],
     search: &'a SearchConfig,
     eval: &'a EvalConfig,
     /// Coup adverse précédent : permet d'essayer en priorité le contre-coup connu.
@@ -394,6 +413,34 @@ fn color_index(color: Color) -> usize {
     } else {
         1
     }
+}
+
+/// Famille de case : centre, développement, bord. Utilisée par l'historique
+/// « par motif » (#3) pour partager l'expérience entre positions similaires.
+#[inline]
+fn square_region(sq: u8) -> usize {
+    let row = sq / 8;
+    let file = sq % 8;
+    let center = (2..=5).contains(&row) && (2..=5).contains(&file);
+    let edge = row == 0 || row == 7 || file == 0 || file == 7;
+    if center {
+        0
+    } else if edge {
+        2
+    } else {
+        1
+    }
+}
+
+/// Index 0..=95 pour l'historique par motif (type de pièce, famille source,
+/// famille cible). Les couleurs restent séparées dans la table elle-même.
+#[inline]
+fn pattern_history_index(board: &Board, m: &Move) -> usize {
+    let kind = board
+        .get(m.from)
+        .map(|p| p.kind)
+        .unwrap_or(PieceType::Pawn);
+    piece_index(kind) * 16 + square_region(m.from) * 4 + square_region(m.to)
 }
 
 /// Score d'ordonnancement : TT move > captures MVV-LVA > promotions > killers > historique.
@@ -439,7 +486,10 @@ fn move_order_score(board: &Board, m: &Move, ctx: &MoveOrderContext) -> i32 {
         return 0;
     }
 
-    ctx.history[color_index(board.turn)][m.to as usize].min(90_000)
+    let ci = color_index(board.turn);
+    let exact = ctx.history[ci][m.to as usize].min(90_000);
+    let pattern = ctx.pattern_history[ci][pattern_history_index(board, m)].min(40_000);
+    (exact + pattern / 2).min(95_000)
 }
 
 /// Coups légaux triés du meilleur au pire selon le contexte de recherche.
@@ -467,10 +517,12 @@ fn worth_quiescence(board: &Board, m: &Move, search: &SearchConfig) -> bool {
 fn plain_ordered_moves(board: &Board, search: &SearchConfig, eval: &EvalConfig) -> Vec<Move> {
     let no_killers = [None, None];
     let no_history = [[0i32; 64]; 2];
+    let no_pattern_history = [[0i32; 128]; 2];
     let ctx = MoveOrderContext {
         tt_move: None,
         killers: &no_killers,
         history: &no_history,
+        pattern_history: &no_pattern_history,
         search,
         eval,
         prev_move: None,
@@ -582,6 +634,9 @@ pub struct Searcher {
     tt: TranspositionTable,
     killers: [[Option<Move>; 2]; MAX_PLY],
     history: [[i32; 64]; 2],
+    /// Historique « par motif » : même gain que l'historique exact, mais
+    /// partagé entre coups similaires (type de pièce + famille source/cible).
+    pattern_history: [[i32; 128]; 2],
     countermoves: [Option<Move>; 4096],
     prev_moves: [Option<Move>; MAX_PLY + 1],
     eval_cache: EvalCache,
@@ -609,6 +664,7 @@ impl Searcher {
             tt: TranspositionTable::new(),
             killers: [[None; 2]; MAX_PLY],
             history: [[0; 64]; 2],
+            pattern_history: [[0; 128]; 2],
             countermoves: [None; 4096],
             prev_moves: [None; MAX_PLY + 1],
             eval_cache: EvalCache::new(),
@@ -761,6 +817,7 @@ impl Searcher {
     pub fn clear_history(&mut self) {
         self.killers = [[None; 2]; MAX_PLY];
         self.history = [[0; 64]; 2];
+        self.pattern_history = [[0; 128]; 2];
         self.countermoves = [None; 4096];
     }
 
@@ -826,10 +883,35 @@ impl Searcher {
                 break;
             }
 
+            // MultiPV : on doit évaluer tous les coups racine avec la fenêtre complète,
+            // sinon les coups élagués n'ont pas de score affichable.
+            let root_full = self.multi_pv > 1;
+            // Scores exacts à la racine : nécessaires pour MultiPV et pour les
+            // erreurs intentionnelles. Avec PVS/fenêtre étroite, un coup qui
+            // échoue bas ne renvoie qu'un upper bound ; si on le range dans
+            // `root_scored` comme un score exact, un blunder peut être pris pour
+            // une excellente alternative et être joué par erreur.
+            //
+            // En revanche, quand `elo_top_n(elo) == 1` (ELO >= 1601), l'erreur
+            // intentionnelle choisit toujours l'indice 0 : elle ne peut pas
+            // changer le coup joué. Payer une recherche pleine fenêtre sur
+            // chaque coup racine dans ce cas ne sert à rien et coûte cher. On
+            // garde donc la recherche rapide (PVS + aspiration) à partir de
+            // 1601 ELO, et on ne force les scores exacts que si un choix parmi
+            // plusieurs coups est réellement possible.
+            let accurate_scores =
+                needs_accurate_root_scores(self.elo, root_full, self.cfg.elo_error_scale);
+
             // Aspiration windows : à partir de la profondeur 3, on cherche dans une
             // petite fenêtre autour du score précédent. Si on sort de la fenêtre,
             // on relance avec la fenêtre complète.
-            let use_aspiration = self.cfg.use_aspiration && depth >= 3 && self.multi_pv <= 1;
+            //
+            // Quand `accurate_scores` est actif, chaque coup racine est déjà
+            // recherché en fenêtre complète. Utiliser une aspiration en plus ne
+            // peut donc que relancer inutilement la même profondeur quand le
+            // score sort de la petite fenêtre : on la désactive dans ce cas.
+            let use_aspiration =
+                self.cfg.use_aspiration && depth >= 3 && self.multi_pv <= 1 && !accurate_scores;
             let window = self.cfg.aspiration_window as f64;
             let mut window_alpha = if use_aspiration {
                 (raw_best - window).max(-MATE_SCORE - 100.0)
@@ -841,21 +923,6 @@ impl Searcher {
             } else {
                 f64::INFINITY
             };
-
-            // MultiPV : on doit évaluer tous les coups racine avec la fenêtre complète,
-            // sinon les coups élagués n'ont pas de score affichable.
-            let root_full = self.multi_pv > 1;
-            // Scores exacts à la racine : nécessaires pour MultiPV et pour les
-            // erreurs intentionnelles. Avec PVS/fenêtre étroite, un coup qui
-            // échoue bas ne renvoie qu'un upper bound ; si on le range dans
-            // `root_scored` comme un score exact, un blunder peut être pris pour
-            // une excellente alternative et être joué par erreur.
-            let accurate_scores =
-                root_full || (elo_error_chance(self.elo) * self.cfg.elo_error_scale / 100) > 0;
-            if root_full {
-                window_alpha = f64::NEG_INFINITY;
-                window_beta = f64::INFINITY;
-            }
 
             let mut accepted = false;
             for _attempt in 0..2 {
@@ -870,6 +937,7 @@ impl Searcher {
                         }),
                         killers: &self.killers[0],
                         history: &self.history,
+                        pattern_history: &self.pattern_history,
                         search: &self.cfg,
                         eval: &self.eval,
                         prev_move: None,
@@ -884,7 +952,7 @@ impl Searcher {
                     break;
                 }
 
-                let (root_best, mut scored) = if self.threads > 1 {
+                let (root_best, scored) = if self.threads > 1 {
                     // Racine parallèle : chaque thread explore un bloc de coups
                     // avec la même fenêtre (un peu plus large qu'en séquentiel,
                     // donc jamais de coupure incorrecte). La TT et le compteur
@@ -941,7 +1009,15 @@ impl Searcher {
                     best_score = if maximizing { score } else { -score };
                     completed_depth = depth;
                     pv_move = Some(mv);
-                    // Tout est maintenant du point de vue du joueur au trait : meilleur = plus grand.
+                    // `val` est en perspective Blanche partout dans la recherche.
+                    // Pour l'affichage MultiPV, les erreurs intentionnelles et
+                    // `best_score`, on convertit ici en perspective du joueur au
+                    // trait : meilleur = plus grand. Sans cette conversion, quand
+                    // Noir joue, `root_scored[0]` était le *pire* coup noir.
+                    let mut scored: Vec<(Move, f64)> = scored
+                        .into_iter()
+                        .map(|(m, v)| (m, if maximizing { v } else { -v }))
+                        .collect();
                     scored.sort_by(|a, b| {
                         b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
                     });
@@ -1121,9 +1197,9 @@ impl Searcher {
             };
 
             // --- Vérification de sécurité matérielle ---
-            // Avant de jouer ce coup, on s'assure qu'il ne mène pas à une perte
-            // de matériel dans les N prochains coups (option TacticalSafetyDepth,
-            // défaut 10 plis). Si le coup est dangereux, on le pénalise.
+            // Filet conservateur : ne pénaliser que les captures dont le SEE
+            // est franchement négatif. Les heuristiques de « danger sur N plis »
+            // ont été retirées car elles pénalisaient trop de coups valides.
             let mover_score = if maximizing { val } else { -val };
             let adjusted = adjust_score_for_safety(
                 board,
@@ -1154,8 +1230,9 @@ impl Searcher {
                 }
             }
 
-            // Le score affiché/choisi est toujours du point de vue du joueur au
-            // trait, pénalité de sécurité incluse (comme pour `root_best`).
+            // `val` reste en perspective Blanche, comme `root_best` et les
+            // fenêtres alpha-beta. La conversion pour l'affichage/les erreurs
+            // intentionnelles est faite dans `search()` après la recherche.
             scored.push((*m, val));
             if beta <= alpha && !root_full {
                 break;
@@ -1417,6 +1494,7 @@ impl Searcher {
                 },
                 killers: &self.killers[ply.min(MAX_PLY - 1)],
                 history: &self.history,
+                pattern_history: &self.pattern_history,
                 search: &self.cfg,
                 eval: &self.eval,
                 prev_move: self.prev_moves[ply],
@@ -1694,7 +1772,23 @@ impl Searcher {
             }
         }
         if self.cfg.use_history {
-            self.history[color_idx][m.to as usize] += (depth * depth) as i32;
+            let gain = (depth * depth) as i32;
+
+            // Gravité : éviter que l'historique ne déborde après plusieurs parties.
+            if self.history[color_idx][m.to as usize] > 1_000_000 {
+                for v in self.history[color_idx].iter_mut() {
+                    *v /= 2;
+                }
+            }
+            self.history[color_idx][m.to as usize] += gain;
+
+            let pi = pattern_history_index(board, m);
+            if self.pattern_history[color_idx][pi] > 1_000_000 {
+                for v in self.pattern_history[color_idx].iter_mut() {
+                    *v /= 2;
+                }
+            }
+            self.pattern_history[color_idx][pi] += gain / 2;
         }
     }
 
@@ -1723,40 +1817,50 @@ impl Searcher {
 
         // Stand pat : évaluation statique de la position courante.
         // Elle sert de borne inférieure (maximizing) ou supérieure (minimizing).
+        // ATTENTION : en échec, « passer » est illégal. Le stand-pat ne peut donc
+        // pas être utilisé comme score ni comme borne tant qu'il reste des
+        // coups d'évasion à explorer ; sinon la quiescence peut inventer une
+        // défense inexistante et masquer un mat.
         let stand_pat = self.eval_score(board);
 
-        if maximizing {
-            if stand_pat >= beta {
-                return beta; // fail hard
+        // Liste des évasions (calculée une seule fois) quand le roi est attaqué.
+        let evasions = if in_check {
+            let moves = legal_moves(board);
+            if moves.is_empty() {
+                return if maximizing { -MATE_SCORE } else { MATE_SCORE };
             }
-            if stand_pat > alpha {
-                alpha = stand_pat;
-            }
+            Some(moves)
         } else {
-            if stand_pat <= alpha {
+            None
+        };
+
+        if !in_check {
+            if maximizing {
+                if stand_pat >= beta {
+                    return beta; // fail hard
+                }
+                if stand_pat > alpha {
+                    alpha = stand_pat;
+                }
+            } else if stand_pat <= alpha {
                 return alpha;
-            }
-            if stand_pat < beta {
+            } else if stand_pat < beta {
                 beta = stand_pat;
             }
         }
 
-        // Génère les candidats : captures + promotions (toujours), et si le roi
-        // est en échec, aussi tous les coups légaux qui répondent à l'échec.
-        let mut moves: Vec<Move> = plain_ordered_moves(board, &self.cfg, &self.eval)
-            .into_iter()
-            .filter(|m| worth_quiescence(board, m, &self.cfg))
-            .collect();
+        // Génère les candidats : en échec, tous les coups légaux ; sinon
+        // seulement les captures/promotions qui passent le filtre SEE.
+        let mut moves: Vec<Move> = if let Some(evasions) = evasions {
+            evasions
+        } else {
+            plain_ordered_moves(board, &self.cfg, &self.eval)
+                .into_iter()
+                .filter(|m| worth_quiescence(board, m, &self.cfg))
+                .collect()
+        };
 
         if in_check {
-            // En échec, un coup non-capture peut sauver le roi. On ajoute tous
-            // les coups légaux qui ne sont pas déjà dans la liste.
-            let all_legal = legal_moves(board);
-            for m in all_legal {
-                if !moves.contains(&m) {
-                    moves.push(m);
-                }
-            }
             // Ré-trie pour garder les bonnes captures en premier.
             moves.sort_by(|a, b| {
                 let va = move_priority(board, a);
@@ -1766,7 +1870,14 @@ impl Searcher {
         }
 
         if maximizing {
-            let mut best = stand_pat;
+            // En échec, on ne peut pas se contenter du stand-pat : le meilleur
+            // coup est le meilleur des évasions réellement explorées.
+            let mut best = if in_check {
+                f64::NEG_INFINITY
+            } else {
+                stand_pat
+            };
+            let mut searched_any = false;
             for m in &moves {
                 self.throttle_nps();
                 if self.limit_reached() {
@@ -1792,6 +1903,7 @@ impl Searcher {
                 }
                 let mut next = *board;
                 next.make_move(m);
+                searched_any = true;
                 let val = self.quiesce(&next, alpha, beta, false);
                 if val > best {
                     best = val;
@@ -1801,9 +1913,18 @@ impl Searcher {
                     break; // beta cutoff
                 }
             }
-            best
+            if searched_any {
+                best
+            } else {
+                stand_pat
+            }
         } else {
-            let mut best = stand_pat;
+            let mut best = if in_check {
+                f64::INFINITY
+            } else {
+                stand_pat
+            };
+            let mut searched_any = false;
             for m in &moves {
                 self.throttle_nps();
                 if self.limit_reached() {
@@ -1827,6 +1948,7 @@ impl Searcher {
                 }
                 let mut next = *board;
                 next.make_move(m);
+                searched_any = true;
                 let val = self.quiesce(&next, alpha, beta, true);
                 if val < best {
                     best = val;
@@ -1836,7 +1958,11 @@ impl Searcher {
                     break; // alpha cutoff
                 }
             }
-            best
+            if searched_any {
+                best
+            } else {
+                stand_pat
+            }
         }
     }
 
@@ -1934,6 +2060,33 @@ mod tests {
     }
 
     #[test]
+    fn accurate_root_scores_are_required_when_an_error_is_possible() {
+        // MultiPV demande toujours des scores exacts.
+        assert!(needs_accurate_root_scores(9999, true, 100));
+        // Erreur possible : scores exacts requis (le chemin PVS ne donne que
+        // des bornes, ce qui a causé une régression de −280 Elo en A/B).
+        assert!(needs_accurate_root_scores(2000, false, 100));
+        assert!(needs_accurate_root_scores(1500, false, 100));
+        // Erreurs désactivées ou ELO maximal : pas d'erreur intentionnelle.
+        assert!(!needs_accurate_root_scores(2000, false, 0));
+        assert!(!needs_accurate_root_scores(9999, false, 100));
+    }
+
+    #[test]
+    fn quiescence_detects_checkmate_when_in_check() {
+        // Noir est mat en un coup : la quiescence ne doit pas se contenter du
+        // stand-pat quand le roi est attaqué (il n'a aucune évasion légale).
+        let board = Board::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").expect("FEN invalide");
+        let mut searcher = Searcher::new();
+        let score = searcher.quiesce(&board, f64::NEG_INFINITY, f64::INFINITY, false);
+        assert!(
+            score >= MATE_SCORE - 1.0,
+            "mat non détecté en quiescence : {}",
+            score
+        );
+    }
+
+    #[test]
     fn searcher_applies_advanced_parameters() {
         let mut searcher = Searcher::new();
         assert!(searcher.set_param("use_pvs", "false"));
@@ -1982,6 +2135,37 @@ mod tests {
             score < -100.0,
             "c3d5 est un blunder mais a reçu le score {}",
             score
+        );
+    }
+
+    #[test]
+    fn black_root_scores_are_ordered_from_the_side_to_move_view() {
+        // Noir peut gagner une dame en jouant Rd8xd4. Les scores racine doivent
+        // être classés du point de vue de Noir : le meilleur coup en premier.
+        // Avant la conversion de perspective, `root_scored[0]` était le pire
+        // coup noir, ce qui faussait les erreurs intentionnelles et le MultiPV.
+        let board = Board::from_fen("3rk3/8/8/8/3Q4/8/8/4K3 b - - 0 1").expect("FEN invalide");
+        let rook_takes_queen = Move::new(
+            crate::alg_to_square("d8").unwrap(),
+            crate::alg_to_square("d4").unwrap(),
+            None,
+        );
+        assert!(legal_moves(&board).contains(&rook_takes_queen));
+
+        let mut searcher = Searcher::new();
+        searcher.elo = 9999; // pas d'erreur aléatoire : meilleur coup garanti
+        searcher.forced_depth = Some(3);
+        let result = searcher.search(&board, None);
+
+        let best = result.best_move.expect("un coup doit être joué");
+        assert_eq!(best, rook_takes_queen);
+        let first = result.root_scored.first().expect("coups racine absents");
+        assert_eq!(first.0, best, "classement racine inversé pour Noir");
+        assert!(first.1 > 0.0, "score noir devrait être positif: {}", first.1);
+        assert!(
+            result.root_scored.windows(2).all(|w| w[0].1 >= w[1].1),
+            "scores racine non triés: {:?}",
+            result.root_scored
         );
     }
 

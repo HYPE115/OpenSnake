@@ -84,8 +84,8 @@ fn evaluate_patterns_both(board: &Board) -> (i32, i32, i32, i32) {
     for_each_fork(board, Color::Black, black_pieces, occupied, &mut bmg, &mut beg);
 
     // Batteries pour blancs
-    for_each_battery(board, Color::White, white_sliders, &mut wmg, &mut weg);
-    for_each_battery(board, Color::Black, black_sliders, &mut bmg, &mut beg);
+    for_each_battery(board, white_sliders, &mut wmg, &mut weg);
+    for_each_battery(board, black_sliders, &mut bmg, &mut beg);
 
     (wmg, weg, bmg, beg)
 }
@@ -218,7 +218,6 @@ fn for_each_fork(
 
 fn for_each_battery(
     board: &Board,
-    color: Color,
     mut a_bits: u64,
     mg: &mut i32,
     eg: &mut i32,

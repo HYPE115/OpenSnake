@@ -432,11 +432,16 @@ pub fn evaluate_with(board: &Board, cfg: &EvalConfig) -> f64 {
         eg += tempo;
     }
 
-    if !cfg.tapered {
-        return mg as f64;
-    }
-    let phase = phase.min(PHASE_MAX);
-    ((mg * phase + eg * (PHASE_MAX - phase)) / PHASE_MAX) as f64
+    let raw = if !cfg.tapered {
+        mg as f64
+    } else {
+        let phase = phase.min(PHASE_MAX);
+        ((mg * phase + eg * (PHASE_MAX - phase)) / PHASE_MAX) as f64
+    };
+    // Modèle de valeur appris par renforcement (Monte-Carlo / TD(1)) :
+    // désactivé par défaut (`UseRlEval=false`), sinon mélange borné avec
+    // l'évaluation classique. Voir `src/rl.rs`.
+    crate::rl::blend_score(board, raw)
 }
 
 /// Convert a centipawn evaluation into the 1-100 score scale.

@@ -1,0 +1,16 @@
+# Base « erreurs connues » (known-errors regression base).
+# Format : FEN | coup_UCI_joué | note
+# Chaque coup listé est une erreur VÉRIFIABLE : il s'agit d'une capture dont le
+# SEE (Static Exchange Evaluation) est NÉGATIF, c.-à-d. on perd plus de matière
+# qu'on ne gagne après la séquence de reprises forcées. Les entrées sont
+# SYNTHÉTIQUES et validées par test (coup légal + SEE<0), pas extraites
+# automatiquement de archive.pgn.
+#
+# NOTE HONNÊTE : `archive.pgn` (TCEC) ne contient pas OpenSnake et il n'y a pas
+# de parseur PGN/SAN intégré ; ce n'est PAS du renforcement learning. C'est une
+# base de régression pour que le moteur (SEE + filet `UseTacticalSafety`) ne
+# refasse pas ces erreurs connues.
+
+4k3/8/1p6/3p4/2n5/3Q4/8/4K3 w - - 0 1|d3c4|Dame prend un cavalier défendu par un pion : perte de la dame (SEE<0)
+4k3/8/8/2p5/3p4/3Q4/8/4K3 w - - 0 1|d3d4|Dame prend un pion défendu par un pion : perte de la dame (SEE<0)
+4k3/8/2p5/3n4/8/3R4/8/4K3 w - - 0 1|d3d5|Tour prend un cavalier défendu par un pion : perte de la tour (SEE<0)
