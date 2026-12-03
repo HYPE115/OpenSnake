@@ -80,7 +80,7 @@ impl Outcome {
 }
 
 /// Un coup joué avec le board avant le coup (pour l'entraînement).
-pub(crate) struct Step {
+pub struct Step {
     pub(crate) board: Board,
     #[allow(dead_code)]
     pub(crate) mv: Move,

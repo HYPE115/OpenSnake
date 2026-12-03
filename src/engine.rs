@@ -445,7 +445,10 @@ pub fn evaluate_with(board: &Board, cfg: &EvalConfig) -> f64 {
     // Apprentissage par renforcement from scratch (self-play) :
     // désactivé par défaut (`UseSelfPlay=false`), mélange borné avec le
     // résultat précédent. Voir `src/selfplay.rs`.
-    crate::selfplay::blend_score(board, after_rl)
+    let after_selfplay = crate::selfplay::blend_score(board, after_rl);
+    // NNUE full : backprop sur les deux couches (w1+b1+w2+b2), pure Rust.
+    // Désactivé par défaut (`UseNNUEFull=false`), mélange borné.
+    crate::nnue_full::blend_score(board, phase.min(24), after_selfplay)
 }
 
 /// Convert a centipawn evaluation into the 1-100 score scale.

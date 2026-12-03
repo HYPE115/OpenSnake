@@ -65,6 +65,16 @@ pub struct Uci {
     selfplay_pct: i32,
     /// Chemin du fichier de poids self-play.
     selfplay_weights_path: String,
+    /// Utiliser la tête de politique apprise par auto-jeu (policy head).
+    use_selfplay_policy: bool,
+    /// Chemin du fichier de poids de la politique.
+    selfplay_policy_weights_path: String,
+    /// Utiliser le NNUE entièrement entraîné (backprop, `nnue_full.rs`).
+    use_nnue_full: bool,
+    /// Pourcentage du NNUE full mélangé à l'évaluation classique.
+    nnue_full_pct: i32,
+    /// Chemin du fichier de poids NNUE full.
+    nnue_full_weights_path: String,
     /// Une recherche principale vient de se terminer et on doit encore calculer
     /// le coup ponder / envoyer `bestmove ... ponder ...`.
     expect_ponder: bool,
@@ -238,6 +248,11 @@ impl Uci {
             use_selfplay: false,
             selfplay_pct: 30,
             selfplay_weights_path: String::new(),
+            use_selfplay_policy: false,
+            selfplay_policy_weights_path: String::new(),
+            use_nnue_full: false,
+            nnue_full_pct: 30,
+            nnue_full_weights_path: String::new(),
         }
     }
 
@@ -379,6 +394,13 @@ impl Uci {
         self.send(out, "option name UseSelfPlay type check default false");
         self.send(out, "option name SelfPlayPct type spin default 30 min 0 max 100");
         self.send(out, "option name SelfPlayWeightsPath type string default ");
+        // Tête de politique apprise par auto-jeu (policy head, from scratch).
+        self.send(out, "option name UseSelfPlayPolicy type check default false");
+        self.send(out, "option name SelfPlayPolicyWeightsPath type string default ");
+        // NNUE full : backprop sur les deux couches (w1+b1+w2+b2).
+        self.send(out, "option name UseNNUEFull type check default false");
+        self.send(out, "option name NNUEFullPct type spin default 30 min 0 max 100");
+        self.send(out, "option name NNUEFullWeightsPath type string default ");
         // SPRT : test séquentiel pour comparer la force de deux moteurs.
         self.send(out, "option name SprtElo0 type spin default -5 min -9999 max 9999");
         self.send(out, "option name SprtElo1 type spin default 5 min -9999 max 9999");
@@ -607,10 +629,17 @@ impl Uci {
                 self.cmd_rl(parts, out);
             }
             "nnue" => {
-                // NNUE : entraînement des poids de sortie sur PGN.
-                //   nnue train <fichier.pgn> [epochs] [lr]
-                //   nnue load <fichier> | nnue clear | nnue status
-                self.cmd_nnue(parts, out);
+                let sub = parts.next().unwrap_or("");
+                if sub == "full" {
+                    self.cmd_nnue_full(parts, out);
+                } else {
+                    let mut s = sub.to_string();
+                    for p in parts {
+                        s.push(' ');
+                        s.push_str(p);
+                    }
+                    self.cmd_nnue(s.split_whitespace(), out);
+                }
             }
             "selfplay" => {
                 // Apprentissage par renforcement from scratch (self-play).
@@ -761,6 +790,16 @@ impl Uci {
                 crate::selfplay::set_enabled(false);
                 crate::selfplay::set_blend_pct(30);
                 crate::selfplay::clear_model();
+                self.use_selfplay_policy = false;
+                self.selfplay_policy_weights_path.clear();
+                crate::selfplay_policy::set_enabled(false);
+                crate::selfplay_policy::clear_model();
+                self.use_nnue_full = false;
+                self.nnue_full_pct = 30;
+                self.nnue_full_weights_path.clear();
+                crate::nnue_full::set_enabled(false);
+                crate::nnue_full::set_blend_pct(30);
+                crate::nnue_full::clear_model();
                 self.sprt.reset();
                 self.book = BookConfig::new();
                 self.book_history = Some(Vec::new());
@@ -867,6 +906,24 @@ impl Uci {
                     crate::selfplay::clear_model();
                 }
             }
+            "usennuefull" => {
+                self.use_nnue_full = parse_bool(value);
+                crate::nnue_full::set_enabled(self.use_nnue_full);
+            }
+            "nnuefullpct" => {
+                if let Ok(v) = value.parse::<i32>() {
+                    self.nnue_full_pct = v.clamp(0, 100);
+                    crate::nnue_full::set_blend_pct(self.nnue_full_pct);
+                }
+            }
+            "nnuefullweightspath" => {
+                self.nnue_full_weights_path = value.to_string();
+                if !value.is_empty() {
+                    let _ = crate::nnue_full::load_model(value);
+                } else {
+                    crate::nnue_full::clear_model();
+                }
+            }
             "useselfplay" => {
                 self.use_selfplay = parse_bool(value);
                 crate::selfplay::set_enabled(self.use_selfplay);
@@ -875,6 +932,18 @@ impl Uci {
                 if let Ok(v) = value.parse::<i32>() {
                     self.selfplay_pct = v.clamp(0, 100);
                     crate::selfplay::set_blend_pct(self.selfplay_pct);
+                }
+            }
+            "usesselfplaypolicy" => {
+                self.use_selfplay_policy = parse_bool(value);
+                crate::selfplay_policy::set_enabled(self.use_selfplay_policy);
+            }
+            "selfplaypolicyweightspath" => {
+                self.selfplay_policy_weights_path = value.to_string();
+                if !value.is_empty() {
+                    let _ = crate::selfplay_policy::load_model(value);
+                } else {
+                    crate::selfplay_policy::clear_model();
                 }
             }
             // SPRT : test séquentiel pour comparer la force de deux moteurs.
@@ -1149,31 +1218,112 @@ impl Uci {
         }
     }
 
+    /// Commandes NNUE full : `nnue full train|load|clear|status`.
+    fn cmd_nnue_full(&mut self, mut parts: std::str::SplitWhitespace, out: &mut io::StdoutLock) {
+        let sub = parts.next().unwrap_or("status");
+        match sub {
+            "train" => {
+                // `nnue full train [games] [depth] [epochs] [lr]` : l'apprentissage
+                // se base sur des parties de self-play (pas de PGN). Les tokens
+                // non numériques sont ignorés, donc `nnue full train 20 3 50` ou un
+                // argument parasite de chemin ne décalent pas les réglages.
+                let nums: Vec<f64> = parts
+                    .filter_map(|s| s.parse::<f64>().ok())
+                    .collect();
+                let get = |i: usize, dflt: f64| -> f64 { nums.get(i).copied().unwrap_or(dflt) };
+                let games = get(0, 50.0).clamp(1.0, 500.0) as u32;
+                let depth = get(1, 3.0).clamp(1.0, 6.0) as u32;
+                let epochs = get(2, 100.0).clamp(1.0, 10_000.0) as usize;
+                let lr = get(3, 0.05).clamp(0.0001, 10.0);
+                self.send(
+                    out,
+                    &format!(
+                        "info string nnue full training games={} depth={} epochs={} lr={:.4} (backprop both layers, pure Rust)",
+                        games, depth, epochs, lr
+                    ),
+                );
+                let cfg = crate::nnue_full::FullTrainConfig {
+                    games,
+                    depth,
+                    epochs,
+                    lr: lr as f32,
+                    l2: 1e-4,
+                };
+                let (model, report) = crate::nnue_full::train_full(cfg);
+                self.send(
+                    out,
+                    &format!(
+                        "info string nnue full done games {} positions {} loss {:.6}",
+                        report.games, report.positions, report.final_loss
+                    ),
+                );
+                match crate::nnue_full::save("nnue_full_weights.bin", &model) {
+                    Ok(()) => {
+                        crate::nnue_full::install_model(model);
+                        self.send(out, "info string nnue full weights saved to nnue_full_weights.bin");
+                    }
+                    Err(e) => self.send(out, &format!("info string nnue full save error: {}", e)),
+                }
+                self.send(
+                    out,
+                    "info string nnue full training complete : setoption name UseNNUEFull value true",
+                );
+            }
+            "load" => {
+                let path = parts.next().unwrap_or("");
+                if path.is_empty() {
+                    self.send(out, "info string nnue full usage: nnue full load <fichier>");
+                    return;
+                }
+                match crate::nnue_full::load_model(path) {
+                    Ok(()) => {
+                        self.nnue_full_weights_path = path.to_string();
+                        self.send(out, &format!("info string nnue full weights loaded: {}", path));
+                    }
+                    Err(err) => self.send(out, &format!("info string nnue full error: {}", err)),
+                }
+            }
+            "clear" => {
+                crate::nnue_full::clear_model();
+                self.nnue_full_weights_path.clear();
+                self.send(out, "info string nnue full weights cleared");
+            }
+            "status" => {
+                let has = crate::nnue_full::has_model();
+                self.send(
+                    out,
+                    &format!(
+                        "info string nnue full use_nnue_full {} custom_weights {} path {}",
+                        crate::nnue_full::enabled(),
+                        has,
+                        if self.nnue_full_weights_path.is_empty() {
+                            "<none>"
+                        } else {
+                            &self.nnue_full_weights_path
+                        }
+                    ),
+                );
+            }
+            _ => self.send(
+                out,
+                "info string nnue full usage: nnue full train [games] [depth] [epochs] [lr] | nnue full load <f> | nnue full clear | nnue full status",
+            ),
+        }
+    }
+
     /// Commandes self-play : `selfplay train|play|save|load|clear|status`.
     fn cmd_selfplay(&mut self, mut parts: std::str::SplitWhitespace, out: &mut io::StdoutLock) {
         let sub = parts.next().unwrap_or("status");
         match sub {
             "train" => {
-                let games = parts
-                    .next()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(50)
-                    .clamp(1, 500);
-                let depth = parts
-                    .next()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(3)
-                    .clamp(1, 6);
-                let epochs = parts
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(100)
-                    .clamp(1, 10_000);
-                let lr = parts
-                    .next()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(0.05);
+                let nums: Vec<f64> = parts
+                    .filter_map(|s| s.parse::<f64>().ok())
+                    .collect();
+                let get = |i: usize, dflt: f64| -> f64 { nums.get(i).copied().unwrap_or(dflt) };
+                let games = get(0, 50.0).clamp(1.0, 500.0) as u32;
+                let depth = get(1, 3.0).clamp(1.0, 6.0) as u32;
+                let epochs = get(2, 100.0).clamp(1.0, 10_000.0) as usize;
+                let lr = get(3, 0.05).clamp(0.0001, 10.0);
                 self.send(
                     out,
                     &format!(
@@ -1204,7 +1354,7 @@ impl Uci {
                 }
                 self.send(
                     out,
-                    "info string selfplay activer : setoption name UseSelfPlay value true",
+                    "info string selfplay training complete : setoption name UseSelfPlay value true",
                 );
             }
             "play" => {
@@ -1298,9 +1448,53 @@ impl Uci {
                     ),
                 ),
             },
+            "policy" => {
+                let sub = parts.next().unwrap_or("status");
+                match sub {
+                    "train" => {
+                        let nums: Vec<f64> = parts.filter_map(|s| s.parse::<f64>().ok()).collect();
+                        let get = |i: usize, dflt: f64| -> f64 { nums.get(i).copied().unwrap_or(dflt) };
+                        let games = get(0, 50.0).clamp(1.0, 500.0) as u32;
+                        let depth = get(1, 2.0).clamp(1.0, 6.0) as u32;
+                        let epochs = get(2, 100.0).clamp(1.0, 10_000.0) as usize;
+                        let lr = get(3, 0.05).clamp(0.0001, 10.0);
+                        self.send(out, &format!("info string selfplay policy training games={} depth={} epochs={} lr={:.4}", games, depth, epochs, lr));
+                        let cfg = crate::selfplay_policy::PolicyTrainConfig { games, depth, max_plies: 150, epochs, learning_rate: lr, l2: 1e-4 };
+                        let (model, report) = crate::selfplay_policy::train_policy(cfg);
+                        crate::selfplay_policy::install_model(model);
+                        self.send(out, &format!("info string selfplay policy done games {} positions {} loss {:.6}", report.games, report.positions, report.final_loss));
+                        match crate::selfplay_policy::save_model("selfplay_policy_weights.txt") {
+                            Ok(()) => self.send(out, "info string selfplay policy weights saved to selfplay_policy_weights.txt"),
+                            Err(e) => self.send(out, &format!("info string selfplay policy save error: {}", e)),
+                        }
+                        self.send(out, "info string selfplay policy training complete : setoption name UseSelfPlayPolicy value true");
+                    }
+                    "save" => {
+                        let path = parts.next().unwrap_or("selfplay_policy_weights.txt");
+                        match crate::selfplay_policy::save_model(path) {
+                            Ok(()) => { self.selfplay_policy_weights_path = path.to_string(); self.send(out, &format!("info string selfplay policy saved {}", path)); }
+                            Err(err) => self.send(out, &format!("info string selfplay policy error: {}", err)),
+                        }
+                    }
+                    "load" => {
+                        let path = parts.next().unwrap_or("");
+                        if path.is_empty() { self.send(out, "info string selfplay policy usage: selfplay policy load <fichier>"); return; }
+                        match crate::selfplay_policy::load_model(path) {
+                            Ok(()) => { self.selfplay_policy_weights_path = path.to_string(); self.send(out, &format!("info string selfplay policy loaded {}", path)); }
+                            Err(err) => self.send(out, &format!("info string selfplay policy error: {}", err)),
+                        }
+                    }
+                    "clear" => { crate::selfplay_policy::clear_model(); self.selfplay_policy_weights_path.clear(); self.send(out, "info string selfplay policy model cleared"); }
+                    "status" => match crate::selfplay_policy::model_summary() {
+                        Some((games, positions, loss)) => self.send(out, &format!("info string selfplay policy model games {} positions {} loss {:.6} enabled {} path {}", games, positions, loss, crate::selfplay_policy::enabled(), if self.selfplay_policy_weights_path.is_empty() { "<none>" } else { &self.selfplay_policy_weights_path })),
+                        None => self.send(out, &format!("info string selfplay policy model none enabled {} path {}", crate::selfplay_policy::enabled(), if self.selfplay_policy_weights_path.is_empty() { "<none>" } else { &self.selfplay_policy_weights_path })),
+                    },
+                    _ => self.send(out, "info string selfplay policy usage: selfplay policy train [games] [depth] [epochs] [lr] | selfplay policy save <f> | selfplay policy load <f> | selfplay policy clear | selfplay policy status"),
+                }
+            }
             _ => self.send(
                 out,
-                "info string selfplay usage: selfplay train [games] [depth] [epochs] [lr] | selfplay play [games] [depth] | selfplay save <f> | selfplay load <f> | selfplay clear | selfplay status",
+                "info string selfplay usage: selfplay train [games] [depth] [epochs] [lr] | selfplay play [games] [depth] | selfplay save <f> | selfplay load <f> | selfplay clear | selfplay status | selfplay policy train|save|load|clear|status",
             ),
         }
     }

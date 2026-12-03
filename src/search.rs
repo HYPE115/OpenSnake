@@ -4,6 +4,7 @@ use crate::engine::{evaluate_with, PHASE_MAX};
 use crate::material_safety::adjust_score_for_safety;
 use crate::move_gen::{is_capture, is_promotion, legal_moves, see};
 use crate::nnue::evaluate_nnue_from_board;
+use crate::selfplay_policy;
 use crate::tables::piece_index;
 use std::collections::HashMap;
 use std::sync::{
@@ -948,6 +949,13 @@ impl Searcher {
                 if let Some(ref allowed) = self.root_moves {
                     moves.retain(|m| allowed.contains(m));
                 }
+                // Tête de politique from scratch : réordonne les coups racine
+                // par score d'apprentissage (π(a|s)). N'affecte pas la légalité
+                // : tous les coups racine restent explorés, seul leur ordre
+                // change. Le meilleur coup reste le max sur tous les coups
+                // racine (re-trié après la recherche). Désactivé par défaut
+                // (`UseSelfPlayPolicy=false`).
+                selfplay_policy::reorder_root(board, &mut moves);
                 if moves.is_empty() {
                     break;
                 }

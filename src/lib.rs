@@ -17,6 +17,8 @@ pub mod uci;
 pub mod rl;
 pub mod nnue_train;
 pub mod selfplay;
+pub mod selfplay_policy;
+pub mod nnue_full;
 
 pub use board::{Board, CastlingRights, Color, Move, Piece, PieceType, square_to_alg, alg_to_square};
 pub use engine::{Engine, ScoredMove, status};

@@ -20,14 +20,14 @@ I had found a chess game writen in python but the ai suck, they taked 30 seconds
 - FEN support ---> Load and export any position with FEN (for all the weird custom positions u want, try to not break the engine please)
 - Bench command ---> Perft benchmark to see how many nodes/sec it can do (nerd stuff)
 - Build script ---> Just run build.bat and u get a .exe (why did i even explain it?)
-- Better eval ---> It's not just "count the pieces" anymore, it also looks at where they stand, pawns, king safety, mobility, pins/forks and all that nerdy shi (plus an optional NNUE, but its weights are not trained, don't get too excited)
+- Better eval ---> It's not just "count the pieces" anymore, it also looks at where they stand, pawns, king safety, mobility, pins/forks and all that nerdy shi (plus optional NNUE networks — untrained `UseNNUE`, or self-play/`archive.pgn`-trained `UseNNUEFull` — all off by default, don't get too excited)
 - Move ordering ---> It tries TT moves, captures with SEE, killer moves and history first so it can throw away the trash faster
 - MultiPV / Hash / AnalyseMode ---> U can ask for many lines, set the table size and make it think without a time limit (handy for analysis)
 - Cute Chess ready ---> Full UCI handshake and async `isready` / `stop` / `ucinewgame` (even while it's thinking), so u can just point Cute Chess at the .exe and run games
 - Human timing ---> Low ELO don't play instantly anymore (delay from ELO: 200 ≈ 2,3 s, 2000 ≈ 0,8 s, 9999 ≈ 0,2 s), configurable in ms with `MoveDelay` + `MoveDelayJitter` for a time range
-- Settings everywhere ---> 82 advanced options on top of the classic ones (evaluation, search, time, opening book), all announced by `uci`, understood by `setoption` and actually used (no fake option crap)
+- Settings everywhere ---> 87 advanced options on top of the classic ones (evaluation, search, time, opening book), all announced by `uci`, understood by `setoption` and actually used (no fake option crap)
 - Optional opening book ---> small book built into Rust (`UseBook`), no PolyGlot file to download, and it respects the human delay
-- Bitboards + magics + threads + SIMD + tablebases + SPRT + NNUE ---> the board is also represented in 64 bits, rooks/bishops/queens come from a magics table, material/PST are updated incrementally, `Threads` splits root moves across several cores, the evaluation processes bitboards in vectorized batches, `SyzygyPath` prepares tablebase probing (binary decoding not written yet, so probe = `None`), SPRT statistically compares two engines, and `UseNNUE` enables a HalfKP network with untrained weights (just clean Rust)
+- Bitboards + magics + threads + SIMD + tablebases + SPRT + NNUE ---> the board is also represented in 64 bits, rooks/bishops/queens come from a magics table, material/PST are updated incrementally, `Threads` splits root moves across several cores, the evaluation processes bitboards in vectorized batches, `SyzygyPath` prepares tablebase probing (binary decoding not written yet, so probe = `None`), SPRT statistically compares two engines, `UseNNUE` enables a HalfKP network with untrained weights (just clean Rust), and `UseNNUEFull` blends an optionally backprop-trained network.
 - Other things ig? idk what other things to add rn, ima see later
 
 # Build
@@ -161,9 +161,9 @@ Some stuff to know so u don't get stuck:
 
 # UCI options
 
-`uci` announces **111 options**: 29 classic ones (including `Threads`, `Ponder`, `SyzygyPath`, `SyzygyProbePieces`, `UseNNUE`, `NNUEWeightsPath`, `UseRlEval`, `UseSelfPlay` and the 5 SPRT options) + 82 advanced parameters. `setoption` is case-insensitive and also accepts `_` / `-` in names (`setoption name eval_mobility value 200` = `EvalMobility`). Settings survive `ucinewgame`; `setoption name Reset` resets everything (`Threads` back to 1, `Ponder` back to false, `SyzygyPath` cleared, `UseNNUE`, `UseRlEval` and `UseSelfPlay` back to false, models cleared, SPRT reset). No option is decorative: every value changes the evaluation, search, time or number of threads (except `Syzygy*`, see the tablebases section: the interface is real but the binary decoding is not written yet).
+`uci` announces **116 options**: 29 classic ones (including `Threads`, `Ponder`, `SyzygyPath`, `SyzygyProbePieces`, `UseNNUE`, `NNUEWeightsPath`, `UseRlEval`, `UseSelfPlay`, `SelfPlayPct`, `SelfPlayWeightsPath`, `UseSelfPlayPolicy`, `SelfPlayPolicyWeightsPath`, `UseNNUEFull`, `NNUEFullPct`, `NNUEFullWeightsPath` and the 5 SPRT options) + 87 advanced parameters. `setoption` is case-insensitive and also accepts `_` / `-` in names (`setoption name eval_mobility value 200` = `EvalMobility`). Settings survive `ucinewgame`; `setoption name Reset` resets everything (`Threads` back to 1, `Ponder` back to false, `SyzygyPath` cleared, `UseNNUE`, `UseRlEval`, `UseSelfPlay`, `UseSelfPlayPolicy`, `UseNNUEFull` back to false, models cleared, SPRT reset). No option is decorative: every value changes the evaluation, search, time or number of threads (except `Syzygy*`, see the tablebases section: the interface is real but the binary decoding is not written yet).
 
-Classic ones: `UCI_Elo` (1–9999, default 2000), `UCI_LimitStrength`, `Hash` (1–1024 MB), `Threads` (1–64, root move splitting), `MultiPV` (1–10), `UCI_AnalyseMode`, `MoveDelay`, `MoveDelayJitter`, `UCI_ShowWDL`, `Debug`, `Ponder`, `UseRlEval`, `RlEvalPct`, `RlWeightsPath`, `UseNNUE`, `NNUEWeightsPath`, `UseSelfPlay`, `SelfPlayPct`, `SelfPlayWeightsPath`. Buttons: `ClearHash`, `ClearHistory`, `Reset`.
+Classic ones: `UCI_Elo` (1–9999, default 2000), `UCI_LimitStrength`, `Hash` (1–1024 MB), `Threads` (1–64, root move splitting), `MultiPV` (1–10), `UCI_AnalyseMode`, `MoveDelay`, `MoveDelayJitter`, `UCI_ShowWDL`, `Debug`, `Ponder`, `UseRlEval`, `RlEvalPct`, `RlWeightsPath`, `UseNNUE`, `NNUEWeightsPath`, `UseSelfPlay`, `SelfPlayPct`, `SelfPlayWeightsPath`, `UseSelfPlayPolicy`, `SelfPlayPolicyWeightsPath`, `UseNNUEFull`, `NNUEFullPct`, `NNUEFullWeightsPath`. Buttons: `ClearHash`, `ClearHistory`, `Reset`.
 
 **Evaluation (21)** — weights in percent, 0 = term disabled, 100 = original value, 200 = twice as strong:
 
@@ -364,6 +364,36 @@ Honest limits:
 - Sample sizes are small; **no strength gain is claimed**. Default `UseSelfPlay=false`.
 - A model trained on 20 self-play games is saved as `selfplay_weights.txt` (loss ~0.563 vs ln 2 ≈ 0.693 chance baseline). Tiny sample, not proof of strength.
 
+## Policy head reinforcement learning (from scratch)
+
+OpenSnake also includes a **policy head** learned from self-play (`src/selfplay_policy.rs`). It is honest about its scope: there is **no framework ML/RL, no GPU, no neural network**. The engine plays against itself, generates its own games, and learns a **linear policy** (piece × square features, 5×64) over the legal moves of each position, with a softmax over the moves and cross-entropy on the move actually played.
+
+- `selfplay policy train [games] [depth] [epochs] [lr]` makes OpenSnake play against itself and fits the linear policy by SGD with L2 on the cross-entropy loss. Defaults: 50 games, depth 2, 100 epochs, lr 0.05.
+- The policy is **only a move-ordering head**: the root moves are sorted by the policy score before the principal search, without changing legality or the final best move (the best move is still the max over all root moves after the re-sort). It is therefore **not** a replacement of the evaluation.
+- The model is saved/loaded: `selfplay policy save <file>`, `selfplay policy load <file>`, `selfplay policy clear`, `selfplay policy status`.
+- `setoption name UseSelfPlayPolicy value true` activates the policy head for the next search; `SelfPlayPolicyWeightsPath` loads a saved policy. Default is **off**.
+
+Honest limits:
+- No framework, no GPU, no deep network. This is a small linear policy on piece-square features.
+- Small sample; **no strength gain is claimed**. Default `UseSelfPlayPolicy=false`.
+
+## NNUE full training (backprop on both layers, from scratch)
+
+OpenSnake includes a **real NNUE HalfKP network trained by backpropagation** (`src/nnue_full.rs`), still dependency-free and pure Rust. It is honest about its scope: a small network (40,960 HalfKP features → 256 hidden ReLU → mg/eg output) trained on self-play games, no framework, no GPU.
+
+- `nnue full train [games] [depth] [epochs] [lr]` makes OpenSnake play against itself, runs forward + backward passes on every position, and updates **both layers** (w1+b1+w2+b2) by SGD with L2. Defaults: 50 games, depth 3, 100 epochs, lr 0.05.
+- The trained weights are saved to `nnue_full_weights.bin` (binary format, ~42 MB) and can be loaded with:
+  - `nnue full load <file>` (UCI command), or
+  - `setoption name NNUEFullWeightsPath value <file>`.
+- `nnue full clear` removes the custom weights and falls back to the deterministic PRNG weights. `nnue full status` shows whether custom weights are active.
+- `setoption name UseNNUEFull value true` blends the trained NNUE with the classical evaluation; `NNUEFullPct` (default 30) controls the blend. Default is **off**.
+- To use it in play: `setoption name UseNNUEFull value true` + `setoption name NNUEFullWeightsPath value nnue_full_weights.bin`.
+
+Honest limits:
+- Rebuilds the accumulator from bitboards on every evaluation, so it is **much slower** than the classical path. Off by default.
+- Small network, small sample; **no strength gain is claimed**. Default `UseNNUEFull=false`.
+- Self-play can reinforce its own biases.
+
 # Cute Chess
 
 U can add OpenSnake as a normal UCI engine, nothing special to install. Example `engines.json`:
@@ -378,7 +408,7 @@ U can add OpenSnake as a normal UCI engine, nothing special to install. Example 
 ]
 ```
 
-Then just start a match/tournament from the GUI or CLI (`cutechess-cli -engine cmd=OpenSnake.exe proto=uci -engine cmd=Other.exe proto=uci -each tc=5+0.05`). The engine only answers after `uci`, handles `isready` during search, reacts to `stop`, and sends `bestmove 0000` when there's no legal move. Options exposed: the 25 classic UCI ones plus all 82 advanced ones listed in **UCI options** above (Cute Chess just passes unknown options to the engine, it doesn't need to know them).
+Then just start a match/tournament from the GUI or CLI (`cutechess-cli -engine cmd=OpenSnake.exe proto=uci -engine cmd=Other.exe proto=uci -each tc=5+0.05`). The engine only answers after `uci`, handles `isready` during search, reacts to `stop`, and sends `bestmove 0000` when there's no legal move. Options exposed: the 25 classic UCI ones plus all 87 advanced ones listed in **UCI options** above (Cute Chess just passes unknown options to the engine, it doesn't need to know them).
 
 Self-play against itself, with `baron30.bin` and colors swapped (`-repeat`) so the games don't always start the same way:
 

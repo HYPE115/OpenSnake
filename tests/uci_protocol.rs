@@ -173,11 +173,23 @@ fn uci_handshake_sends_id_and_options() {
         handshake.iter().any(|l| l.starts_with("option name SelfPlayWeightsPath")),
         "SelfPlayWeightsPath manquant"
     );
+    assert!(
+        handshake.iter().any(|l| l.starts_with("option name UseNNUEFull")),
+        "UseNNUEFull manquant"
+    );
+    assert!(
+        handshake.iter().any(|l| l.starts_with("option name NNUEFullPct")),
+        "NNUEFullPct manquant"
+    );
+    assert!(
+        handshake.iter().any(|l| l.starts_with("option name NNUEFullWeightsPath")),
+        "NNUEFullWeightsPath manquant"
+    );
     let option_count = handshake
         .iter()
         .filter(|l| l.starts_with("option name "))
         .count();
-    assert_eq!(option_count, 111, "nombre d'options UCI attendu : 111");
+    assert_eq!(option_count, 116, "nombre d'options UCI attendu : 116");
 }
 
 #[test]
