@@ -21,7 +21,7 @@
 //! perft ne paient rien pour le NNUE.
 
 use crate::board::{Board, Color, PieceType};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 // --- Constantes d'architecture ----------------------------------------------
 
@@ -35,10 +35,10 @@ const PIECE_TYPES: usize = 5; // Pawn, Knight, Bishop, Rook, Queen
 const SQ_REL: usize = 64;
 
 /// Nombre de features par côté : 64 (roi) × 5 (types) × 64 (cases relatives).
-const FEATURES_PER_SIDE: usize = KING_SQ * PIECE_TYPES * SQ_REL; // 20 480
+pub(crate) const FEATURES_PER_SIDE: usize = KING_SQ * PIECE_TYPES * SQ_REL; // 20 480
 
 /// Features totales (nous + adversaire).
-const FEATURES_TOTAL: usize = 2 * FEATURES_PER_SIDE; // 40 960
+pub(crate) const FEATURES_TOTAL: usize = 2 * FEATURES_PER_SIDE; // 40 960
 
 /// Taille de la couche cachée.
 /// 256 neurones : assez pour capturer des motifs positionnels riches,
@@ -115,6 +115,114 @@ impl NnueWeights {
 /// Poids du réseau (OnceLock sur Box pour éviter le stack overflow).
 static WEIGHTS: OnceLock<Box<NnueWeights>> = OnceLock::new();
 
+/// Poids de sortie personnalisés (couche 2), chargés depuis un fichier texte.
+/// Quand `Some`, ils remplacent `w.w2_mg / w.w2_eg / w.b2_mg / w.b2_eg` dans
+/// `evaluate_nnue`. La couche 1 (w1 / b1) reste celle générée par le PRNG.
+static CUSTOM_W2: RwLock<Option<([i16; HIDDEN], [i16; HIDDEN], i16, i16)>> =
+    RwLock::new(None);
+
+/// Charge des poids de sortie NNUE depuis un texte au format :
+///   w2_mg <h> <v>
+///   w2_eg <h> <v>
+///   b2_mg <v>
+///   b2_eg <v>
+pub fn load_w2_from_text(text: &str) -> Result<(), String> {
+    let mut w2_mg = None;
+    let mut w2_eg = None;
+    let mut b2_mg: Option<i16> = None;
+    let mut b2_eg: Option<i16> = None;
+    let mut count_mg = 0usize;
+    let mut count_eg = 0usize;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        match parts[0] {
+            "w2_mg" => {
+                let h: usize = parts.get(1).and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("index w2_mg invalide: {line}"))?;
+                let v: i16 = parts.get(2).and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("valeur w2_mg invalide: {line}"))?;
+                if h >= HIDDEN {
+                    return Err(format!("index w2_mg hors bornes: {h}"));
+                }
+                if w2_mg.is_none() {
+                    w2_mg = Some([0i16; HIDDEN]);
+                }
+                w2_mg.as_mut().unwrap()[h] = v;
+                count_mg += 1;
+            }
+            "w2_eg" => {
+                let h: usize = parts.get(1).and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("index w2_eg invalide: {line}"))?;
+                let v: i16 = parts.get(2).and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("valeur w2_eg invalide: {line}"))?;
+                if h >= HIDDEN {
+                    return Err(format!("index w2_eg hors bornes: {h}"));
+                }
+                if w2_eg.is_none() {
+                    w2_eg = Some([0i16; HIDDEN]);
+                }
+                w2_eg.as_mut().unwrap()[h] = v;
+                count_eg += 1;
+            }
+            "b2_mg" => {
+                b2_mg = Some(parts.get(1).and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("valeur b2_mg invalide: {line}"))?);
+            }
+            "b2_eg" => {
+                b2_eg = Some(parts.get(1).and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("valeur b2_eg invalide: {line}"))?);
+            }
+            _ => {}
+        }
+    }
+
+    let w2_mg = w2_mg.ok_or_else(|| "w2_mg manquant".to_string())?;
+    let w2_eg = w2_eg.ok_or_else(|| "w2_eg manquant".to_string())?;
+    let b2_mg = b2_mg.ok_or_else(|| "b2_mg manquant".to_string())?;
+    let b2_eg = b2_eg.ok_or_else(|| "b2_eg manquant".to_string())?;
+    if count_mg != HIDDEN || count_eg != HIDDEN {
+        return Err(format!(
+            "poids incomplets: w2_mg {}/{} w2_eg {}/{}",
+            count_mg, HIDDEN, count_eg, HIDDEN
+        ));
+    }
+
+    let mut custom = CUSTOM_W2.write().map_err(|_| "verrou CUSTOM_W2 empoisonné".to_string())?;
+    *custom = Some((w2_mg, w2_eg, b2_mg, b2_eg));
+    Ok(())
+}
+
+/// Efface les poids de sortie personnalisés (revient aux poids par défaut).
+pub fn clear_custom_w2() {
+    if let Ok(mut custom) = CUSTOM_W2.write() {
+        *custom = None;
+    }
+}
+
+/// Indique si des poids de sortie personnalisés sont chargés.
+pub(crate) fn has_custom_w2() -> bool {
+    CUSTOM_W2.read().map(|c| c.is_some()).unwrap_or(false)
+}
+
+/// Retourne les poids de sortie actifs (custom si chargés, sinon par défaut),
+/// copiés par valeur pour éviter de retenir le verrou pendant l'évaluation.
+fn active_w2(w: &NnueWeights) -> ([i16; HIDDEN], [i16; HIDDEN], i16, i16) {
+    if let Ok(custom) = CUSTOM_W2.read() {
+        if let Some((w2m, w2e, bm, be)) = custom.as_ref() {
+            return (*w2m, *w2e, *bm, *be);
+        }
+    }
+    (w.w2_mg, w.w2_eg, w.b2_mg, w.b2_eg)
+}
+
 /// PRNG xorshift64* (déterminist, rapide, sans dépendance).
 struct Xorshift64(u64);
 
@@ -146,7 +254,7 @@ impl Xorshift64 {
 
 /// Index de caractéristique pour une pièce donnée.
 /// Retourne un index dans [0; FEATURES_TOTAL).
-fn feature_index(side_to_move: Color, king_sq: u8, kind: PieceType, sq: u8) -> usize {
+pub(crate) fn feature_index(side_to_move: Color, king_sq: u8, kind: PieceType, sq: u8) -> usize {
     let pt_idx = match kind {
         PieceType::Pawn => 0,
         PieceType::Knight => 1,
@@ -226,12 +334,13 @@ pub fn evaluate_nnue(_board: &Board, accum: &NnueAccumulator, _phase: i32) -> (i
         hidden[h] = accum.accum[h].max(0) + w.b1[h] as i32;
     }
 
-    // Couche 2 : caché → sortie mg / eg.
-    let mut out_mg = w.b2_mg as i32;
-    let mut out_eg = w.b2_eg as i32;
+    // Couche 2 : caché → sortie mg / eg (poids custom si chargés, copiés par valeur).
+    let (w2_mg, w2_eg, b2_mg, b2_eg) = active_w2(&w);
+    let mut out_mg = b2_mg as i32;
+    let mut out_eg = b2_eg as i32;
     for h in 0..HIDDEN {
-        out_mg += hidden[h] * w.w2_mg[h] as i32;
-        out_eg += hidden[h] * w.w2_eg[h] as i32;
+        out_mg += hidden[h] * w2_mg[h] as i32;
+        out_eg += hidden[h] * w2_eg[h] as i32;
     }
 
     // Normalisation : diviser par un facteur pour garder des valeurs

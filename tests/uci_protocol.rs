@@ -157,11 +157,15 @@ fn uci_handshake_sends_id_and_options() {
         handshake.iter().any(|l| l.starts_with("option name RlWeightsPath")),
         "RlWeightsPath manquant"
     );
+    assert!(
+        handshake.iter().any(|l| l.starts_with("option name NNUEWeightsPath")),
+        "NNUEWeightsPath manquant"
+    );
     let option_count = handshake
         .iter()
         .filter(|l| l.starts_with("option name "))
         .count();
-    assert_eq!(option_count, 107, "nombre d'options UCI attendu : 107");
+    assert_eq!(option_count, 108, "nombre d'options UCI attendu : 108");
 }
 
 #[test]

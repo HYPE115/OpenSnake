@@ -57,6 +57,8 @@ pub struct Uci {
     rl_eval_pct: i32,
     /// Chemin du fichier de poids RL.
     rl_weights_path: String,
+    /// Chemin du fichier de poids de sortie NNUE entraînés (`nnue train`).
+    nnue_weights_path: String,
     /// Une recherche principale vient de se terminer et on doit encore calculer
     /// le coup ponder / envoyer `bestmove ... ponder ...`.
     expect_ponder: bool,
@@ -226,6 +228,7 @@ impl Uci {
             use_rl_eval: false,
             rl_eval_pct: 30,
             rl_weights_path: String::new(),
+            nnue_weights_path: String::new(),
         }
     }
 
@@ -361,6 +364,8 @@ impl Uci {
         self.send(out, "option name UseRlEval type check default false");
         self.send(out, "option name RlEvalPct type spin default 30 min 0 max 100");
         self.send(out, "option name RlWeightsPath type string default ");
+        // NNUE : poids de sortie entraînés (chargement externe).
+        self.send(out, "option name NNUEWeightsPath type string default ");
         // SPRT : test séquentiel pour comparer la force de deux moteurs.
         self.send(out, "option name SprtElo0 type spin default -5 min -9999 max 9999");
         self.send(out, "option name SprtElo1 type spin default 5 min -9999 max 9999");
@@ -588,6 +593,12 @@ impl Uci {
                 //   rl status | rl save <fichier> | rl load <fichier> | rl clear
                 self.cmd_rl(parts, out);
             }
+            "nnue" => {
+                // NNUE : entraînement des poids de sortie sur PGN.
+                //   nnue train <fichier.pgn> [epochs] [lr]
+                //   nnue load <fichier> | nnue clear | nnue status
+                self.cmd_nnue(parts, out);
+            }
             _ => {
                 // Commande inconnue, ignorée (comme le demande la spec UCI).
             }
@@ -721,6 +732,8 @@ impl Uci {
                 crate::rl::set_enabled(false);
                 crate::rl::set_blend_pct(30);
                 crate::rl::clear_model();
+                self.nnue_weights_path.clear();
+                crate::nnue::clear_custom_w2();
                 self.sprt.reset();
                 self.book = BookConfig::new();
                 self.book_history = Some(Vec::new());
@@ -805,6 +818,17 @@ impl Uci {
                 self.rl_weights_path = value.to_string();
                 if !value.is_empty() {
                     let _ = crate::rl::load_model(value);
+                }
+            }
+            // NNUE : charger des poids de sortie entraînés.
+            "nnueweightspath" => {
+                self.nnue_weights_path = value.to_string();
+                if !value.is_empty() {
+                    if let Ok(text) = std::fs::read_to_string(&value) {
+                        let _ = crate::nnue::load_w2_from_text(&text);
+                    }
+                } else {
+                    crate::nnue::clear_custom_w2();
                 }
             }
             // SPRT : test séquentiel pour comparer la force de deux moteurs.
@@ -976,6 +1000,105 @@ impl Uci {
             _ => self.send(
                 out,
                 "info string rl usage: rl train <pgn> [epochs] [lr] | rl status | rl save <f> | rl load <f> | rl clear",
+            ),
+        }
+    }
+
+    /// Commandes NNUE : `nnue train|load|clear|status`.
+    fn cmd_nnue(&mut self, mut parts: std::str::SplitWhitespace, out: &mut io::StdoutLock) {
+        let sub = parts.next().unwrap_or("status");
+        match sub {
+            "train" => {
+                let path = match parts.next() {
+                    Some(p) if !p.is_empty() => p,
+                    _ => {
+                        self.send(
+                            out,
+                            "info string nnue usage: nnue train <fichier.pgn> [epochs] [learning_rate]",
+                        );
+                        return;
+                    }
+                };
+                let epochs = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(300)
+                    .clamp(1, 10_000);
+                let lr = parts
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.005);
+                self.send(
+                    out,
+                    &format!(
+                        "info string nnue training {} epochs {} lr {:.4} (pure Rust, couche de sortie seulement)",
+                        path, epochs, lr
+                    ),
+                );
+                match crate::nnue_train::train_nnue_output(path, epochs, lr) {
+                    Ok((games_count, positions, loss)) => {
+                        self.send(
+                            out,
+                            &format!(
+                                "info string nnue done games {} positions {} loss {:.6}",
+                                games_count, positions, loss
+                            ),
+                        );
+                        self.send(out, "info string nnue weights saved in nnue_w2_trained.txt");
+                        self.send(
+                            out,
+                            "info string nnue load avec : setoption name NNUEWeightsPath value nnue_w2_trained.txt",
+                        );
+                    }
+                    Err(err) => self.send(out, &format!("info string nnue error: {}", err)),
+                }
+            }
+            "load" => {
+                let path = parts.next().unwrap_or("");
+                if path.is_empty() {
+                    self.send(out, "info string nnue usage: nnue load <fichier>");
+                    return;
+                }
+                let text = match std::fs::read_to_string(path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.send(out, &format!("info string nnue error: {}", e));
+                        return;
+                    }
+                };
+                match crate::nnue::load_w2_from_text(&text) {
+                    Ok(()) => {
+                        self.nnue_weights_path = path.to_string();
+                        self.send(out, &format!("info string nnue weights loaded: {}", path));
+                    }
+                    Err(err) => self.send(out, &format!("info string nnue error: {}", err)),
+                }
+            }
+            "clear" => {
+                crate::nnue::clear_custom_w2();
+                self.nnue_weights_path.clear();
+                self.send(out, "info string nnue weights cleared");
+            }
+            "status" => {
+                let has_custom = crate::nnue::has_custom_w2();
+                self.send(
+                    out,
+                    &format!(
+                        "info string nnue use_nnue {} custom_weights {} path {}",
+                        self.use_nnue,
+                        has_custom,
+                        if self.nnue_weights_path.is_empty() {
+                            "<none>"
+                        } else {
+                            &self.nnue_weights_path
+                        }
+                    ),
+                );
+            }
+            _ => self.send(
+                out,
+                "info string nnue usage: nnue train <pgn> [epochs] [lr] | nnue load <f> | nnue clear | nnue status",
             ),
         }
     }

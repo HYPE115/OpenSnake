@@ -163,7 +163,7 @@ Some stuff to know so u don't get stuck:
 
 `uci` announces **107 options**: 25 classic ones (including `Threads`, `Ponder`, `SyzygyPath`, `SyzygyProbePieces`, `UseNNUE`, `UseRlEval` and the 5 SPRT options) + 82 advanced parameters. `setoption` is case-insensitive and also accepts `_` / `-` in names (`setoption name eval_mobility value 200` = `EvalMobility`). Settings survive `ucinewgame`; `setoption name Reset` resets everything (`Threads` back to 1, `Ponder` back to false, `SyzygyPath` cleared, `UseNNUE` and `UseRlEval` back to false, the RL model cleared, SPRT reset). No option is decorative: every value changes the evaluation, search, time or number of threads (except `Syzygy*`, see the tablebases section: the interface is real but the binary decoding is not written yet).
 
-Classic ones: `UCI_Elo` (1–9999, default 2000), `UCI_LimitStrength`, `Hash` (1–1024 MB), `Threads` (1–64, root move splitting), `MultiPV` (1–10), `UCI_AnalyseMode`, `MoveDelay`, `MoveDelayJitter`, `UCI_ShowWDL`, `Debug`, `Ponder`, `UseRlEval`, `RlEvalPct`, `RlWeightsPath`. Buttons: `ClearHash`, `ClearHistory`, `Reset`.
+Classic ones: `UCI_Elo` (1–9999, default 2000), `UCI_LimitStrength`, `Hash` (1–1024 MB), `Threads` (1–64, root move splitting), `MultiPV` (1–10), `UCI_AnalyseMode`, `MoveDelay`, `MoveDelayJitter`, `UCI_ShowWDL`, `Debug`, `Ponder`, `UseRlEval`, `RlEvalPct`, `RlWeightsPath`, `UseNNUE`, `NNUEWeightsPath`. Buttons: `ClearHash`, `ClearHistory`, `Reset`.
 
 **Evaluation (21)** — weights in percent, 0 = term disabled, 100 = original value, 200 = twice as strong:
 
@@ -312,7 +312,24 @@ The accumulator is rebuilt from the bitboards on every NNUE evaluation. It is no
 
 `UseNNUE` command: `setoption name UseNNUE value true` enables the blend with the NNUE network, `false` (default) goes back to pure classical evaluation. `Reset` sets it back to false.
 
-Without training, the "NNUE with trained weights" checkbox remains open in `todo.md`.
+## NNUE output-weight training (pure Rust, no dependency)
+
+OpenSnake can **adjust the NNUE output layer** (`w2_mg`, `w2_eg`, `b2_mg`, `b2_eg`) on a PGN file with a small, dependency-free trainer (`src/nnue_train.rs`). It is honest about its scope: this is a **linear regression on the output layer only**, not backpropagation through the whole HalfKP network, and not AlphaZero.
+
+- `nnue train <file.pgn> [epochs] [lr]` parses the PGN with the native SAN parser, replays every move, computes the NNUE hidden activations (layer 1 weights stay deterministic PRNG), and trains the output layer by logistic regression on the final game result (White win / draw / Black win). L2 regularization is applied.
+- The trained weights are saved to `nnue_w2_trained.txt` and can be loaded with:
+  - `nnue load <file>` (UCI command), or
+  - `setoption name NNUEWeightsPath value <file>`.
+- `nnue clear` removes the custom weights and falls back to the deterministic PRNG weights. `nnue status` shows whether custom weights are active.
+- Defaults: 300 epochs, learning rate 0.005, L2 1e-4.
+- A model trained on this repo's `archive.pgn` is saved as `nnue_w2_trained.txt` (48/48 games parsed, 7,206 positions, final logistic loss **0.593**; chance baseline is ln 2 ≈ 0.693). That is a small fit on a tiny sample, **not proof of strength**.
+- To use it in play: `setoption name UseNNUE value true` + `setoption name NNUEWeightsPath value nnue_w2_trained.txt`. `UseNNUE` is **off by default**.
+
+Honest limits:
+- `archive.pgn` (TCEC) contains **48 games between other engines** and **no OpenSnake game**; it is an expert-outcome dataset, not a replay of OpenSnake's own mistakes.
+- 48 games is tiny. The trained output layer can overfit and is **not guaranteed** to be stronger.
+- Only the output layer is trained; the hidden layer (w1 / b1) remains untrained PRNG weights.
+- This is **not** a trained NNUE in the usual sense, and **not** a policy network.
 
 ## Reinforcement learning (PGN value learning)
 
