@@ -161,9 +161,9 @@ Some stuff to know so u don't get stuck:
 
 # UCI options
 
-`uci` announces **107 options**: 25 classic ones (including `Threads`, `Ponder`, `SyzygyPath`, `SyzygyProbePieces`, `UseNNUE`, `UseRlEval` and the 5 SPRT options) + 82 advanced parameters. `setoption` is case-insensitive and also accepts `_` / `-` in names (`setoption name eval_mobility value 200` = `EvalMobility`). Settings survive `ucinewgame`; `setoption name Reset` resets everything (`Threads` back to 1, `Ponder` back to false, `SyzygyPath` cleared, `UseNNUE` and `UseRlEval` back to false, the RL model cleared, SPRT reset). No option is decorative: every value changes the evaluation, search, time or number of threads (except `Syzygy*`, see the tablebases section: the interface is real but the binary decoding is not written yet).
+`uci` announces **111 options**: 29 classic ones (including `Threads`, `Ponder`, `SyzygyPath`, `SyzygyProbePieces`, `UseNNUE`, `NNUEWeightsPath`, `UseRlEval`, `UseSelfPlay` and the 5 SPRT options) + 82 advanced parameters. `setoption` is case-insensitive and also accepts `_` / `-` in names (`setoption name eval_mobility value 200` = `EvalMobility`). Settings survive `ucinewgame`; `setoption name Reset` resets everything (`Threads` back to 1, `Ponder` back to false, `SyzygyPath` cleared, `UseNNUE`, `UseRlEval` and `UseSelfPlay` back to false, models cleared, SPRT reset). No option is decorative: every value changes the evaluation, search, time or number of threads (except `Syzygy*`, see the tablebases section: the interface is real but the binary decoding is not written yet).
 
-Classic ones: `UCI_Elo` (1–9999, default 2000), `UCI_LimitStrength`, `Hash` (1–1024 MB), `Threads` (1–64, root move splitting), `MultiPV` (1–10), `UCI_AnalyseMode`, `MoveDelay`, `MoveDelayJitter`, `UCI_ShowWDL`, `Debug`, `Ponder`, `UseRlEval`, `RlEvalPct`, `RlWeightsPath`, `UseNNUE`, `NNUEWeightsPath`. Buttons: `ClearHash`, `ClearHistory`, `Reset`.
+Classic ones: `UCI_Elo` (1–9999, default 2000), `UCI_LimitStrength`, `Hash` (1–1024 MB), `Threads` (1–64, root move splitting), `MultiPV` (1–10), `UCI_AnalyseMode`, `MoveDelay`, `MoveDelayJitter`, `UCI_ShowWDL`, `Debug`, `Ponder`, `UseRlEval`, `RlEvalPct`, `RlWeightsPath`, `UseNNUE`, `NNUEWeightsPath`, `UseSelfPlay`, `SelfPlayPct`, `SelfPlayWeightsPath`. Buttons: `ClearHash`, `ClearHistory`, `Reset`.
 
 **Evaluation (21)** — weights in percent, 0 = term disabled, 100 = original value, 200 = twice as strong:
 
@@ -347,6 +347,22 @@ Honest limits:
 - 48 games is tiny. The learned model can overfit and is **not guaranteed** to be stronger; it is off by default.
 - This is **not** a trained NNUE and not a policy network: only a value model is learned.
 - The parser ignores headers, `{...}` / `;` comments, `(...)` variations and move numbers; it handles SAN castling, promotions, captures, en passant and disambiguation. It replays games from the standard initial position (no `[FEN]` support yet).
+
+## Self-play reinforcement learning (from scratch)
+
+OpenSnake includes a **real self-play reinforcement learning** path (`src/selfplay.rs`). It is honest about its scope: there is **no framework ML/RL, no GPU, no neural network**. The engine plays against itself, generates its own games, and trains a **linear value model** (piece × square features, 5×64) by Monte-Carlo / TD(1) logistic regression on the final game result.
+
+- `selfplay train [games] [depth] [epochs] [lr]` makes OpenSnake play against itself, labels every position with the final result, and trains the linear value model by gradient descent. Defaults: 50 games, depth 3, 100 epochs, lr 0.05.
+- `selfplay play [games] [depth]` just plays self-play games and reports results (no training).
+- The model is saved/loaded: `selfplay save <file>`, `selfplay load <file>`, `selfplay clear`, `selfplay status`.
+- `setoption name UseSelfPlay value true` blends the learned value with the classical evaluation; `SelfPlayPct` (default 30) controls the blend. `SelfPlayWeightsPath` loads a saved model. Default is **off**.
+- The learned value is from White's perspective, like the classical evaluation.
+
+Honest limits:
+- No framework, no GPU, no deep network. This is a small linear model on piece-square features.
+- The engine plays against itself at low depth; self-play can reinforce its own biases.
+- Sample sizes are small; **no strength gain is claimed**. Default `UseSelfPlay=false`.
+- A model trained on 20 self-play games is saved as `selfplay_weights.txt` (loss ~0.563 vs ln 2 ≈ 0.693 chance baseline). Tiny sample, not proof of strength.
 
 # Cute Chess
 

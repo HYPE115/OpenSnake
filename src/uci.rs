@@ -59,6 +59,12 @@ pub struct Uci {
     rl_weights_path: String,
     /// Chemin du fichier de poids de sortie NNUE entraînés (`nnue train`).
     nnue_weights_path: String,
+    /// Utiliser le modèle de valeur appris par self-play (`selfplay.rs`).
+    use_selfplay: bool,
+    /// Pourcentage du modèle self-play mélangé à l'évaluation classique.
+    selfplay_pct: i32,
+    /// Chemin du fichier de poids self-play.
+    selfplay_weights_path: String,
     /// Une recherche principale vient de se terminer et on doit encore calculer
     /// le coup ponder / envoyer `bestmove ... ponder ...`.
     expect_ponder: bool,
@@ -229,6 +235,9 @@ impl Uci {
             rl_eval_pct: 30,
             rl_weights_path: String::new(),
             nnue_weights_path: String::new(),
+            use_selfplay: false,
+            selfplay_pct: 30,
+            selfplay_weights_path: String::new(),
         }
     }
 
@@ -366,6 +375,10 @@ impl Uci {
         self.send(out, "option name RlWeightsPath type string default ");
         // NNUE : poids de sortie entraînés (chargement externe).
         self.send(out, "option name NNUEWeightsPath type string default ");
+        // Apprentissage par renforcement from scratch (self-play).
+        self.send(out, "option name UseSelfPlay type check default false");
+        self.send(out, "option name SelfPlayPct type spin default 30 min 0 max 100");
+        self.send(out, "option name SelfPlayWeightsPath type string default ");
         // SPRT : test séquentiel pour comparer la force de deux moteurs.
         self.send(out, "option name SprtElo0 type spin default -5 min -9999 max 9999");
         self.send(out, "option name SprtElo1 type spin default 5 min -9999 max 9999");
@@ -599,6 +612,14 @@ impl Uci {
                 //   nnue load <fichier> | nnue clear | nnue status
                 self.cmd_nnue(parts, out);
             }
+            "selfplay" => {
+                // Apprentissage par renforcement from scratch (self-play).
+                //   selfplay train [games] [depth] [epochs] [lr]
+                //   selfplay play [games] [depth]
+                //   selfplay save <fichier> | selfplay load <fichier>
+                //   selfplay clear | selfplay status
+                self.cmd_selfplay(parts, out);
+            }
             _ => {
                 // Commande inconnue, ignorée (comme le demande la spec UCI).
             }
@@ -734,6 +755,12 @@ impl Uci {
                 crate::rl::clear_model();
                 self.nnue_weights_path.clear();
                 crate::nnue::clear_custom_w2();
+                self.use_selfplay = false;
+                self.selfplay_pct = 30;
+                self.selfplay_weights_path.clear();
+                crate::selfplay::set_enabled(false);
+                crate::selfplay::set_blend_pct(30);
+                crate::selfplay::clear_model();
                 self.sprt.reset();
                 self.book = BookConfig::new();
                 self.book_history = Some(Vec::new());
@@ -829,6 +856,25 @@ impl Uci {
                     }
                 } else {
                     crate::nnue::clear_custom_w2();
+                }
+            }
+            // Self-play : charger des poids de valeur entraînés.
+            "selfplayweightspath" => {
+                self.selfplay_weights_path = value.to_string();
+                if !value.is_empty() {
+                    let _ = crate::selfplay::load_model(value);
+                } else {
+                    crate::selfplay::clear_model();
+                }
+            }
+            "useselfplay" => {
+                self.use_selfplay = parse_bool(value);
+                crate::selfplay::set_enabled(self.use_selfplay);
+            }
+            "selfplaypct" => {
+                if let Ok(v) = value.parse::<i32>() {
+                    self.selfplay_pct = v.clamp(0, 100);
+                    crate::selfplay::set_blend_pct(self.selfplay_pct);
                 }
             }
             // SPRT : test séquentiel pour comparer la force de deux moteurs.
@@ -1099,6 +1145,162 @@ impl Uci {
             _ => self.send(
                 out,
                 "info string nnue usage: nnue train <pgn> [epochs] [lr] | nnue load <f> | nnue clear | nnue status",
+            ),
+        }
+    }
+
+    /// Commandes self-play : `selfplay train|play|save|load|clear|status`.
+    fn cmd_selfplay(&mut self, mut parts: std::str::SplitWhitespace, out: &mut io::StdoutLock) {
+        let sub = parts.next().unwrap_or("status");
+        match sub {
+            "train" => {
+                let games = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(50)
+                    .clamp(1, 500);
+                let depth = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(3)
+                    .clamp(1, 6);
+                let epochs = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(100)
+                    .clamp(1, 10_000);
+                let lr = parts
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.05);
+                self.send(
+                    out,
+                    &format!(
+                        "info string selfplay training games={} depth={} epochs={} lr={:.4} (self-play from scratch, pure Rust)",
+                        games, depth, epochs, lr
+                    ),
+                );
+                let cfg = crate::selfplay::SelfPlayTrainConfig {
+                    games,
+                    depth,
+                    max_plies: 200,
+                    epochs,
+                    learning_rate: lr,
+                    l2: 1e-4,
+                };
+                let (model, report) = crate::selfplay::train_selfplay(cfg);
+                crate::selfplay::install_model(model);
+                self.send(
+                    out,
+                    &format!(
+                        "info string selfplay done games {} positions {} loss {:.6}",
+                        report.games, report.positions, report.final_loss
+                    ),
+                );
+                match crate::selfplay::save_model("selfplay_weights.txt") {
+                    Ok(()) => self.send(out, "info string selfplay model saved to selfplay_weights.txt"),
+                    Err(e) => self.send(out, &format!("info string selfplay save error: {}", e)),
+                }
+                self.send(
+                    out,
+                    "info string selfplay activer : setoption name UseSelfPlay value true",
+                );
+            }
+            "play" => {
+                let games = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(10)
+                    .clamp(1, 100);
+                let depth = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(3)
+                    .clamp(1, 6);
+                self.send(
+                    out,
+                    &format!(
+                        "info string selfplay play {} games depth {} (self-play from scratch)",
+                        games, depth
+                    ),
+                );
+                for g in 0..games {
+                    let (steps, outcome) = crate::selfplay::play_selfplay_game(depth, 200);
+                    self.send(
+                        out,
+                        &format!(
+                            "info string selfplay game {} plies={} result={:?}",
+                            g + 1,
+                            steps.len(),
+                            outcome
+                        ),
+                    );
+                }
+            }
+            "save" => {
+                let path = parts.next().unwrap_or("selfplay_weights.txt");
+                match crate::selfplay::save_model(path) {
+                    Ok(()) => {
+                        self.selfplay_weights_path = path.to_string();
+                        self.send(out, &format!("info string selfplay saved {}", path));
+                    }
+                    Err(err) => self.send(out, &format!("info string selfplay error: {}", err)),
+                }
+            }
+            "load" => {
+                let path = parts.next().unwrap_or("");
+                if path.is_empty() {
+                    self.send(out, "info string selfplay usage: selfplay load <fichier>");
+                    return;
+                }
+                match crate::selfplay::load_model(path) {
+                    Ok(()) => {
+                        self.selfplay_weights_path = path.to_string();
+                        self.send(out, &format!("info string selfplay loaded {}", path));
+                    }
+                    Err(err) => self.send(out, &format!("info string selfplay error: {}", err)),
+                }
+            }
+            "clear" => {
+                crate::selfplay::clear_model();
+                self.selfplay_weights_path.clear();
+                self.send(out, "info string selfplay model cleared");
+            }
+            "status" => match crate::selfplay::model_summary() {
+                Some((games, positions, loss)) => self.send(
+                    out,
+                    &format!(
+                        "info string selfplay model games {} positions {} loss {:.6} enabled {} pct {} path {}",
+                        games,
+                        positions,
+                        loss,
+                        crate::selfplay::enabled(),
+                        crate::selfplay::blend_pct(),
+                        if self.selfplay_weights_path.is_empty() {
+                            "<none>"
+                        } else {
+                            &self.selfplay_weights_path
+                        }
+                    ),
+                ),
+                None => self.send(
+                    out,
+                    &format!(
+                        "info string selfplay model none enabled {} pct {} path {}",
+                        crate::selfplay::enabled(),
+                        crate::selfplay::blend_pct(),
+                        if self.selfplay_weights_path.is_empty() {
+                            "<none>"
+                        } else {
+                            &self.selfplay_weights_path
+                        }
+                    ),
+                ),
+            },
+            _ => self.send(
+                out,
+                "info string selfplay usage: selfplay train [games] [depth] [epochs] [lr] | selfplay play [games] [depth] | selfplay save <f> | selfplay load <f> | selfplay clear | selfplay status",
             ),
         }
     }

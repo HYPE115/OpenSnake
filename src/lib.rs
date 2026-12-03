@@ -16,6 +16,7 @@ pub mod tables;
 pub mod uci;
 pub mod rl;
 pub mod nnue_train;
+pub mod selfplay;
 
 pub use board::{Board, CastlingRights, Color, Move, Piece, PieceType, square_to_alg, alg_to_square};
 pub use engine::{Engine, ScoredMove, status};

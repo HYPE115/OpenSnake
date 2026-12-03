@@ -441,7 +441,11 @@ pub fn evaluate_with(board: &Board, cfg: &EvalConfig) -> f64 {
     // Modèle de valeur appris par renforcement (Monte-Carlo / TD(1)) :
     // désactivé par défaut (`UseRlEval=false`), sinon mélange borné avec
     // l'évaluation classique. Voir `src/rl.rs`.
-    crate::rl::blend_score(board, raw)
+    let after_rl = crate::rl::blend_score(board, raw);
+    // Apprentissage par renforcement from scratch (self-play) :
+    // désactivé par défaut (`UseSelfPlay=false`), mélange borné avec le
+    // résultat précédent. Voir `src/selfplay.rs`.
+    crate::selfplay::blend_score(board, after_rl)
 }
 
 /// Convert a centipawn evaluation into the 1-100 score scale.
